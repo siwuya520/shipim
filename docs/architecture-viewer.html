@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShipIM 分布式 IM 架构图高清交互查看器</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --canvas: #0b1120;
+    }
+    body.light {
+      --bg: #f8fafc;
+      --panel: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --canvas: #f1f5f9;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      z-index: 10;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 5px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      transition: all 0.15s;
+    }
+    button:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .zoom-label {
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 46px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+    .main {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    aside {
+      width: 265px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .tab {
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .tab:hover {
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .tab.active {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: var(--accent);
+    }
+    .tab-title { font-size: 13px; font-weight: 600; }
+    .tab-sub { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .tip {
+      margin-top: auto;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    #viewport {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      background: var(--canvas);
+      background-image: radial-gradient(var(--border) 1px, transparent 1px);
+      background-size: 22px 22px;
+      cursor: grab;
+    }
+    #viewport.dragging { cursor: grabbing; }
+    #stage {
+      position: absolute;
+      top: 0;
+      left: 0;
+      transform-origin: 0 0;
+      padding: 40px;
+    }
+    #stage svg {
+      max-width: none !important;
+      height: auto !important;
+      user-select: none;
+    }
+    .status {
+      position: absolute;
+      bottom: 14px;
+      right: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body class="light">
+  <header>
+    <div class="title">
+      ShipIM 架构图高清查看器
+      <span class="badge">方案 A · 4 进程中台形态</span>
+    </div>
+    <div class="controls">
+      <button onclick="zoomBy(1.2)">放大 +</button>
+      <span class="zoom-label" id="zoomPct">100%</span>
+      <button onclick="zoomBy(1 / 1.2)">缩小 -</button>
+      <button onclick="fitToScreen()">自适应居中</button>
+      <button onclick="reset100()">原始 100%</button>
+      <button onclick="toggleTheme()">切换深/浅色</button>
+      <button onclick="downloadSVG()">导出高清 SVG</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside id="sidebar"></aside>
+    <div id="viewport">
+      <div id="stage"></div>
+      <div class="status" id="statusBar">鼠标滚轮无级缩放 · 按住左键拖拽平移 · 双击自适应</div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>
+    const DIAGRAMS = [
+      {
+        id: "overview",
+        title: "00 · 四进程系统总览",
+        sub: "四进程职责、内部 RPC 与消息存储",
+        code: `flowchart LR
+  subgraph L1["端侧与上游业务"]
+    direction TB
+    C["客户端 / CLI压测SDK"]
+    GAME["游戏服 Game<br/>(美食船 / 小海盗)"]
+  end
+
+  subgraph L2["接入与寻址层"]
+    direction TB
+    LOGIN["进程 1：中台 Login<br/>(内嵌 Navigator 调度)<br/>/v1/login & /v1/im/agent<br/>无锁快照 + 带宽调权 + 跨Zone备选"]
+    GW["进程 2：Gateway / Agent<br/>Linux EPOLLONESHOT + 256KiB背压<br/>哈希分桶路由块 LRU<br/>直播间本地 JoinLocalRoom"]
+  end
+
+  subgraph L3["控制与消息中台层"]
+    direction TB
+    ST["进程 3：State 控制层<br/>严格鉴权(先绑后ACK)<br/>O(1)时间轮 + 10s重连租约<br/>多端路由管理"]
+    subgraph P4["进程 4：Worker 消息中台"]
+      direction TB
+      MC["MsgCore<br/>权限 / 幂等 / 固定高水位Sync<br/>已读 & 撤回"]
+      TR["MsgTransfer (可独立扩容)<br/>批消费 / 防回退批量Seq<br/>写入100条分桶"]
+      CONV["Conv & Actor 分发器<br/>200人读写扩散切换<br/>哈希分桶块 / 直播间广播"]
+    end
+  end
+
+  subgraph L4["中间件与存储层"]
+    direction TB
+    ETCD[("etcd<br/>网关发现 & 遥测")]
+    REDIS[("Redis<br/>多端路由 / 幂等")]
+    MQ[["Kafka<br/>按租户与会话分区"]]
+    MONGO[("MongoDB<br/>100条分桶历史 & heads")]
+    MYSQL[("MySQL<br/>群成员版本 & 三游标会话")]
+  end
+
+  C -->|"① 登录与寻址"| LOGIN
+  C <-->|"② TCP长连 (LTV帧)"| GW
+  GW <-->|"③ 鉴权 / 重连 / 续租 / 断连 RPC"| ST
+  GW -->|"④ 发送 / 补拉 / 已读 / 撤回 RPC"| MC
+  GAME -->|"业务角色 BizGroupPush"| CONV
+
+  MC -->|"分区写"| MQ
+  MQ -->|"批消费"| TR
+  TR -->|"提交后分发"| CONV
+  CONV -->|"⑤ 内部gRPC: PushDirect / 32B热推 / 零名单广播"| GW
+
+  GW -.->|"1s负载与RPC地址上报"| ETCD
+  ETCD -.->|"Watch快照(TCP+gRPC)"| LOGIN
+  ETCD -.->|"Watch网关gRPC池"| ST
+  ETCD -.->|"Watch网关gRPC池"| CONV
+  ETCD -.->|"发现 State / Worker 端点"| GW
+  ST <--> REDIS
+  TR -->|"事务发号并提交 Timeline"| MONGO
+  MC -.->|"读分桶补拉"| MONGO
+  CONV <--> MYSQL`
+      },
+      {
+        id: "gateway",
+        title: "02 · Gateway 接入层",
+        sub: "Linux EPOLLONESHOT 读写链路与请求关联",
+        code: `flowchart LR
+  subgraph ReadPath["上行读路径（空闲零读协程）"]
+    direction LR
+    SOCK1["客户端 TCP Socket"] -->|"① Accept + 关Nagle + 非阻塞"| EP["② Linux epoll<br/>EPOLLIN | EPOLLONESHOT"]
+    EP -->|"③ EpollWait(256) 批量捞事件"| WCH["④ 缓冲 channel workCh"]
+    WCH -->|"⑤ 固定工作池 [8,128]<br/>每协程复用 4KB buf"| HREAD["⑥ handleEpollRead<br/>非阻塞 syscall.Read"]
+    HREAD -->|"⑦ 2B 长度头拆粘包/半包"| DEC["StreamDecoder.Feed"]
+    DEC -->|"⑧ 仅完整帧刷新 lastFrame"| ROUTE["dispatchFrame<br/>Ping 本地处理 / 其他命令有序入队"]
+    ROUTE -->|"鉴权 / 重连"| ST["State 控制 RPC"]
+    ROUTE -->|"发消息 / 补拉 / 已读 / 撤回"| WK["Worker 业务 RPC"]
+    ROUTE -->|"进退房"| ROOM["网关本地房间表"]
+  end
+
+  subgraph WritePath["下行写路径（空闲零写协程 + 零拷贝扇出）"]
+    direction LR
+    DISP2["Conv 分发器"] -->|"⑨ 32B指纹 + 1份ImmutableFrame"| RW["⑩ 本地 512块 O(1) LRU"]
+    RW -->|"⑪ 核验 MinSeq & BoundUID"| ENQ["⑫ Conn.Enqueue<br/>双检锁 + 256KB/256帧上限"]
+    ENQ -->|"⑬ 队列空→非空时懒启动"| FLUSH["⑭ 短命 flushLoop<br/>换批无锁 writeFull"]
+    FLUSH -->|"⑮ 累计 egressBytes"| SOCK2["客户端 TCP Socket"]
+  end`
+      },
+      {
+        id: "navigator",
+        title: "03 · Login 与 Navigator",
+        sub: "etcd 租约和订阅恢复、带宽加权与无锁寻址",
+        code: `flowchart LR
+  GW["Gateway<br/>每秒上报负载与地址"] -->|"Lease / KeepAlive"| ETCD["etcd 注册表"]
+  ETCD -->|"Get + Watch(rev+1)<br/>中断后全量校正"| SCHED["Scheduler<br/>五点带宽窗口"]
+  SCHED --> SNAP["atomic.Pointer<br/>本地不可变快照"]
+  CLIENT["玩家客户端"] -->|"渠道票据"| LOGIN["Login 验票 + MySQL 账号"]
+  LOGIN -->|"签发租户令牌"| CLIENT
+  CLIENT -->|"/v1/im/agent"| AGENT["校验令牌后就地调度"]
+  SNAP --> AGENT
+  AGENT -->|"主候选、可用备选、TTL"| CLIENT`
+      },
+      {
+        id: "state",
+        title: "04 · State 连接生命周期",
+        sub: "鉴权、活跃租约、断连宽限与跨网关接管",
+        code: `stateDiagram-v2
+  [*] --> Connected: TCP 建连
+  Connected --> Active: VerifySession 验签并绑 Redis 路由，Gateway 保存 Session 后回 ACK
+  Connected --> Closed: 鉴权失败或完整帧进展超时
+  Active --> Active: Gateway 批量 RenewSessions 延长活跃租约
+  Active --> Grace: 正常断连，记录重连宽限租约
+  Grace --> Active: 新 Gateway 验签，Redis 复用 prev_conn_id
+  Grace --> Closed: 宽限期结束，CAS 条件解绑
+  Active --> Closed: 顶号、封禁或活跃租约过期
+  Closed --> [*]`
+      },
+      {
+        id: "msgcore",
+        title: "05 · 消息流水线与分桶",
+        sub: "Kafka 受理、MongoDB 事务发号与 SDK 补拉",
+        code: `sequenceDiagram
+  autonumber
+  participant C1 as 发送方 SDK
+  participant GW as Gateway
+  participant MC as Worker MsgCore
+  participant R as Redis
+  participant K as Kafka
+  participant TR as Worker MsgTransfer
+  participant M as MongoDB Timeline
+  participant D as Dispatcher
+  participant C2 as 接收方 SDK
+
+  C1->>GW: 上行 client_msg_id 和 request_id
+  GW->>MC: HandleUplink
+  MC->>R: Reserve 幂等键
+  MC->>K: 按租户和会话写入，等待 acks=all
+  MC-->>GW: accepted 和 server_msg_id
+  GW-->>C1: UplinkAck 携带原 request_id
+  K->>TR: 同分区消费并按会话合批
+  TR->>M: 事务核对 writer_epoch、去重、发号、写桶、推进可读水位
+  TR-->>K: 成功后推进消费位点
+  TR->>D: 投递可读消息到尽力而为的推送队列
+  D-->>C2: 经 Gateway 在线推送
+  C2->>GW: SyncConvs 分页发现落后会话
+  C2->>GW: Sync 固定 UntilSeq，逐页补拉
+  GW->>MC: HandleSync
+  MC->>M: 按权限边界读区间
+  GW-->>C2: SyncAck 携带 request_id、NextSeq、More`
+      },
+      {
+        id: "conv",
+        title: "06 · 多租户分级分发",
+        sub: "独立摘要投影、有界在线推送与双模式大群分发",
+        code: `flowchart TB
+  TR["MongoDB Timeline 已提交"] --> INDEX["projection_due_at 待投影"]
+  INDEX --> PROJ["后台 ProjectRange<br/>MySQL 摘要或稀疏 @"]
+  PROJ --> MARK["推进 projected_seq"]
+  TR --> DISP["OnCommittedBatch<br/>有界在线分片队列"]
+  DISP -->|"私聊 / 小群"| DIRECT["查多端 Redis 路由<br/>按网关 PushDirect"]
+  DISP -->|"大群 / 频道"| ACTOR["按租户会话分片<br/>TrySubmit 合批"]
+  ACTOR -->|"长期大群"| BLOCK["成员版本 + 脏用户 + TTL<br/>Roomwire 内容寻址路由块"]
+  ACTOR -->|"直播频道本地房间模式"| ROOM["BroadcastLocalRoom<br/>网关按本机房间表下发"]
+  DISP -.->|"队列满丢在线通知"| SYNC["客户端可按权限补拉持久历史"]
+  ACTOR -.->|"队列满"| SYNC
+  BIZ["业务服 game 角色"] -->|"BizGroupPush"| DIRECT`
+      }
+    ];
+
+    let currentIdx = 0;
+    let scale = 1;
+    let tx = 0, ty = 0;
+    let isDragging = false, startX = 0, startY = 0;
+    let renderCounter = 0;
+
+    const sidebar = document.getElementById("sidebar");
+    const viewport = document.getElementById("viewport");
+    const stage = document.getElementById("stage");
+    const zoomPct = document.getElementById("zoomPct");
+
+    function initMermaid() {
+      const dark = !document.body.classList.contains("light");
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "loose",
+        theme: dark ? "dark" : "default",
+        flowchart: { useMaxWidth: false, htmlLabels: true, curve: "basis" },
+        sequence: { useMaxWidth: false }
+      });
+    }
+
+    function applyTransform() {
+      stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+      zoomPct.textContent = `${Math.round(scale * 100)}%`;
+    }
+
+    function fitToScreen() {
+      const svg = stage.querySelector("svg");
+      if (!svg) return;
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      const rect = svg.getBBox ? svg.getBBox() : { width: svg.clientWidth, height: svg.clientHeight };
+      const sw = (svg.viewBox?.baseVal?.width || rect.width || 1200) + 80;
+      const sh = (svg.viewBox?.baseVal?.height || rect.height || 700) + 80;
+      scale = Math.min((vw - 40) / sw, (vh - 40) / sh, 1.5);
+      if (scale < 0.2) scale = 0.2;
+      tx = (vw - sw * scale) / 2;
+      ty = (vh - sh * scale) / 2;
+      applyTransform();
+    }
+
+    function reset100() {
+      scale = 1;
+      tx = 20;
+      ty = 20;
+      applyTransform();
+    }
+
+    function zoomBy(factor, cx = viewport.clientWidth / 2, cy = viewport.clientHeight / 2) {
+      const next = Math.min(Math.max(scale * factor, 0.15), 6);
+      const ratio = next / scale;
+      tx = cx - (cx - tx) * ratio;
+      ty = cy - (cy - ty) * ratio;
+      scale = next;
+      applyTransform();
+    }
+
+    async function renderDiagram(idx) {
+      currentIdx = idx;
+      document.querySelectorAll(".tab").forEach((el, i) => el.classList.toggle("active", i === idx));
+      stage.innerHTML = `<div style="padding:40px;color:#64748b">正在渲染高清 SVG...</div>`;
+      initMermaid();
+      try {
+        renderCounter++;
+        const { svg } = await mermaid.render(`mmd_${renderCounter}`, DIAGRAMS[idx].code);
+        stage.innerHTML = svg;
+        requestAnimationFrame(fitToScreen);
+      } catch (e) {
+        stage.innerHTML = `<pre style="color:#ef4444;padding:24px">渲染失败：${e.message}</pre>`;
+      }
+    }
+
+    function toggleTheme() {
+      document.body.classList.toggle("light");
+      renderDiagram(currentIdx);
+    }
+
+    function downloadSVG() {
+      const svg = stage.querySelector("svg");
+      if (!svg) return;
+      const blob = new Blob([svg.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `shipim-${DIAGRAMS[currentIdx].id}.svg`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // 构建侧边切换列表
+    DIAGRAMS.forEach((d, idx) => {
+      const btn = document.createElement("button");
+      btn.className = "tab";
+      btn.innerHTML = `<span class="tab-title">${d.title}</span><span class="tab-sub">${d.sub}</span>`;
+      btn.onclick = () => renderDiagram(idx);
+      sidebar.appendChild(btn);
+    });
+    const tip = document.createElement("div");
+    tip.className = "tip";
+    tip.innerHTML = "<b>操作提示</b><br/>• 滚轮：以鼠标位置为中心无级放大<br/>• 左键按住：自由拖拽画布<br/>• 双击画布：一键自适应居中<br/>• 右上角可导出矢量 SVG 插入简历/PPT";
+    sidebar.appendChild(tip);
+
+    // 滚轮缩放
+    viewport.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const rect = viewport.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15, cx, cy);
+    }, { passive: false });
+
+    // 拖拽平移
+    viewport.addEventListener("mousedown", (e) => {
+      isDragging = true;
+      startX = e.clientX - tx;
+      startY = e.clientY - ty;
+      viewport.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!isDragging) return;
+      tx = e.clientX - startX;
+      ty = e.clientY - startY;
+      applyTransform();
+    });
+    window.addEventListener("mouseup", () => {
+      isDragging = false;
+      viewport.classList.remove("dragging");
+    });
+    viewport.addEventListener("dblclick", fitToScreen);
+    window.addEventListener("resize", fitToScreen);
+
+    renderDiagram(0);
+  </script>
+</body>
+</html>

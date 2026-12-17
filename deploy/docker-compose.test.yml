@@ -1,0 +1,84 @@
+services:
+  etcd:
+    container_name: !reset null
+    ports: !reset []
+    healthcheck:
+      test: ["CMD-SHELL", "ETCDCTL_API=3 /usr/local/bin/etcdctl endpoint health"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  redis:
+    container_name: !reset null
+    ports: !reset []
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  kafka:
+    container_name: !reset null
+    ports: !reset []
+
+  mongodb:
+    container_name: !reset null
+    ports: !reset []
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - >-
+          try { rs.status() }
+          catch (e) { try { rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]}) } catch (e) {} }
+          quit(db.hello().isWritablePrimary ? 0 : 1)
+      interval: 2s
+      timeout: 5s
+      retries: 40
+
+  mysql:
+    container_name: !reset null
+    ports: !reset []
+    environment:
+      MYSQL_ROOT_HOST: "%"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping --protocol=tcp -h 127.0.0.1 --silent"]
+      interval: 2s
+      timeout: 4s
+      retries: 40
+
+  linux-tests:
+    image: golang:1.26.0-bookworm
+    platform: linux/amd64
+    profiles: ["test"]
+    working_dir: /src
+    init: true
+    volumes:
+      - ..:/src:ro
+    environment:
+      CGO_ENABLED: "1"
+      SHIPIM_REAL_INFRA: "1"
+      SHIPIM_REDIS_ADDR: redis:6379
+      SHIPIM_MYSQL_DSN: "root:shipim_dev_password@tcp(mysql:3306)/shipim?parseTime=true&charset=utf8mb4"
+      SHIPIM_MONGO_URI: "mongodb://mongodb:27017/?directConnection=true&replicaSet=rs0"
+      SHIPIM_KAFKA_BROKERS: kafka:9092
+      SHIPIM_ETCD_ENDPOINTS: etcd:2379
+    depends_on:
+      etcd:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      mongodb:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    command:
+      - bash
+      - -ec
+      - |
+        go vet ./...
+        go test -race -count=1 -v ./...
