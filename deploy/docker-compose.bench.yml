@@ -1,0 +1,26 @@
+services:
+  kafka:
+    environment:
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  mongodb:
+    command: ["mongod","--replSet","rs0","--bind_ip_all","--wiredTigerCacheSizeGB","1"]
+  bench:
+    image: golang:1.26.0-bookworm
+    init: true
+    ulimits:
+      nofile:
+        soft: 300000
+        hard: 300000
+    volumes:
+      - ../tmp/realbench-bin:/bench:ro
+      - ./bench/run.sh:/run-bench.sh:ro
+    environment:
+      SHIPIM_DEV_MODE: "1"
+      SHIPIM_REDIS_ADDR: redis:6379
+      SHIPIM_MYSQL_DSN: "root:shipim_dev_password@tcp(mysql:3306)/shipim?parseTime=true&charset=utf8mb4"
+      SHIPIM_MONGO_URI: "mongodb://mongodb:27017/?directConnection=true&replicaSet=rs0"
+      SHIPIM_KAFKA_BROKERS: kafka:9092
+      SHIPIM_ETCD_ENDPOINTS: etcd:2379
+      BENCH_ARGS: "${BENCH_ARGS:--n 100000 -a 10000 -s 60}"
+    command: ["bash", "/run-bench.sh"]
+

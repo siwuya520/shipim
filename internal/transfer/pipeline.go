@@ -31,6 +31,15 @@ type SummaryProjector interface {
 	ResolveDiffusionMode(ctx context.Context, appID, convID string, convType domain.ConvType, nextSeqHint int64) (domain.DiffusionMode, bool)
 }
 
+type multiBatchTimelineStore interface {
+	ClaimWriterEpochs(ctx context.Context, convKeys []string) (map[string]uint64, error)
+	CommitMultiBatchTx(ctx context.Context, reqs []domain.CommitBatchReq) ([]domain.CommitBatchResult, error)
+}
+
+type projectionNotifier interface {
+	NotifyProjectionPending(appID, convID string)
+}
+
 // Pipeline 实现强一致持久化流水线：
 //  1. 绑定 Kafka 分区生命周期（OnAssigned / OnRevoked / OnLost）：失权或命中 ErrStaleWriterEpoch 后永久锁定围栏，严禁旧实例原地重抢代数！
 //  2. 默认启用 TimelineStore.CommitBatchTx 单事务统一发号、绑定、Write-Once 落桶与水位推进（彻底根除跨存储 Malloc 空洞）；
@@ -82,12 +91,20 @@ func NewDurable(bus domain.EventBus, timeline domain.TimelineStore, pusher PushC
 // Start 订阅事件总线：优先挂载 rebalance 生命周期钩子，退化路径直接按批次消费。
 // 由服务启动入口调用。
 func (p *Pipeline) Start(ctx context.Context) error {
+	hooks := domain.PartitionLifecycleHooks{
+		OnAssigned: p.OnPartitionsAssigned,
+		OnRevoked:  func(_ context.Context, parts []int32) { p.OnPartitionsRevoked(parts) },
+		OnLost:     p.OnPartitionsLost,
+	}
+	if p.projectAsync && p.seq == nil {
+		if _, ok := p.timeline.(multiBatchTimelineStore); ok {
+			if gbBus, ok := p.bus.(domain.GroupBatchEventBus); ok {
+				return gbBus.SubscribeWithGroupBatch(ctx, hooks, p.handlePartitionGroupBatch, p.handlePartitionBatch)
+			}
+		}
+	}
 	if rbBus, ok := p.bus.(domain.RebalanceAwareEventBus); ok {
-		return rbBus.SubscribeWithLifecycle(ctx, domain.PartitionLifecycleHooks{
-			OnAssigned: p.OnPartitionsAssigned,
-			OnRevoked:  func(_ context.Context, parts []int32) { p.OnPartitionsRevoked(parts) },
-			OnLost:     p.OnPartitionsLost,
-		}, p.handlePartitionBatch)
+		return rbBus.SubscribeWithLifecycle(ctx, hooks, p.handlePartitionBatch)
 	}
 	return p.bus.Subscribe(ctx, func(ctx context.Context, partitionKey string, batch []domain.Message) error {
 		return p.handlePartitionBatch(ctx, -1, partitionKey, batch)
@@ -349,6 +366,150 @@ func (p *Pipeline) commitDurable(ctx context.Context, key domain.ConvKey, writer
 		}
 		if len(visible) > 0 {
 			p.pusher.OnCommittedBatch(ctx, key.ConvID, visible)
+		}
+		if pn, ok := p.pusher.(projectionNotifier); ok {
+			pn.NotifyProjectionPending(key.AppID, key.ConvID)
+		}
+	}
+	return nil
+}
+
+// handlePartitionGroupBatch 将同分区内多个互不相交的普通消息会话合并为单次 MongoDB 组提交事务。
+// 遇到有序公会命令、写代数失效或批量事务异常时返回错误，由上游回退到单会话 handlePartitionBatch 精确隔离。
+func (p *Pipeline) handlePartitionGroupBatch(ctx context.Context, part int32, groups []domain.PartitionConvBatch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	mb, ok := p.timeline.(multiBatchTimelineStore)
+	if !ok || !p.projectAsync || p.seq != nil {
+		return errors.New("group batch commit not supported")
+	}
+
+	keys := make([]domain.ConvKey, len(groups))
+	sks := make([]string, len(groups))
+	for i, g := range groups {
+		if len(g.Msgs) == 0 {
+			continue
+		}
+		for _, m := range g.Msgs {
+			if m.GuildCommand != nil {
+				return errors.New("guild command requires single-conversation path")
+			}
+		}
+		ck := resolveBatchConvKey(g.PartitionKey, g.Msgs)
+		keys[i] = ck
+		sks[i] = ck.String()
+	}
+
+	epochs := make([]uint64, len(groups))
+	var missingSKs []string
+	var missingIdxs []int
+
+	p.epochMu.Lock()
+	if part >= 0 && p.revokedParts[part] {
+		p.epochMu.Unlock()
+		return domain.ErrPartitionOwnershipLost
+	}
+	for i, sk := range sks {
+		if sk == "" {
+			continue
+		}
+		if part >= 0 {
+			p.convPartition[sk] = part
+			set, exists := p.partConvs[part]
+			if !exists {
+				set = make(map[string]struct{})
+				p.partConvs[part] = set
+			}
+			set[sk] = struct{}{}
+		}
+		if p.fencedConvs[sk] {
+			p.epochMu.Unlock()
+			return domain.ErrStaleWriterEpoch
+		}
+		if ep, exists := p.convEpochs[sk]; exists && ep > 0 {
+			epochs[i] = ep
+		} else {
+			missingSKs = append(missingSKs, sk)
+			missingIdxs = append(missingIdxs, i)
+		}
+	}
+	p.epochMu.Unlock()
+
+	if len(missingSKs) > 0 {
+		claimed, err := mb.ClaimWriterEpochs(ctx, missingSKs)
+		if err != nil {
+			return err
+		}
+		p.epochMu.Lock()
+		if part >= 0 && p.revokedParts[part] {
+			p.epochMu.Unlock()
+			return domain.ErrPartitionOwnershipLost
+		}
+		var fallbackIdxs []int
+		for _, idx := range missingIdxs {
+			sk := sks[idx]
+			if ep, ok := claimed[sk]; ok && ep > 0 {
+				p.convEpochs[sk] = ep
+				delete(p.fencedConvs, sk)
+				delete(p.pendingAllocSeq, sk)
+				epochs[idx] = ep
+			} else {
+				fallbackIdxs = append(fallbackIdxs, idx)
+			}
+		}
+		p.epochMu.Unlock()
+
+		for _, idx := range fallbackIdxs {
+			ep, err := p.ClaimConv(ctx, sks[idx])
+			if err != nil {
+				return err
+			}
+			epochs[idx] = ep
+		}
+	}
+
+	reqs := make([]domain.CommitBatchReq, 0, len(groups))
+	reqKeys := make([]domain.ConvKey, 0, len(groups))
+	for i, g := range groups {
+		if len(g.Msgs) == 0 {
+			continue
+		}
+		reqs = append(reqs, domain.CommitBatchReq{
+			AppID:             keys[i].AppID,
+			ConvID:            keys[i].ConvID,
+			WriterEpoch:       epochs[i],
+			Msgs:              g.Msgs,
+			UpdateHeadSummary: true,
+		})
+		reqKeys = append(reqKeys, keys[i])
+	}
+	if len(reqs) == 0 {
+		return nil
+	}
+
+	results, err := mb.CommitMultiBatchTx(ctx, reqs)
+	if err != nil {
+		return err
+	}
+	pn, hasPN := p.pusher.(projectionNotifier)
+	for i, res := range results {
+		if p.pusher != nil && res.NewReadable > res.PrevReadable {
+			visible := make([]domain.Message, 0, len(res.Committed))
+			for _, m := range res.Committed {
+				if m.Seq > res.PrevReadable && m.Seq <= res.NewReadable {
+					visible = append(visible, m)
+				}
+			}
+			if len(visible) > 0 {
+				p.pusher.OnCommittedBatch(ctx, reqKeys[i].ConvID, visible)
+			}
+			if hasPN {
+				pn.NotifyProjectionPending(reqKeys[i].AppID, reqKeys[i].ConvID)
+			}
 		}
 	}
 	return nil

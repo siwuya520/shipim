@@ -31,15 +31,16 @@ import (
 // MaxBatch 与 MaxWait 共同决定单分区批次规模，进而影响失败重试时需从已提交位点重放的消息量。
 // Config 配置 Kafka 消息总线参数。
 type Config struct {
-	Brokers             []string      // Kafka Broker 节点地址列表
-	Topic               string        // 消息总线目标 Topic 名称
-	ConsumerGroup       string        // 消费者组名称
-	Partitions          int32         // 非严格模式下自动创建 Topic 时的默认分区数
-	MaxBatch            int           // 单次 PollRecords 最大拉取消息条数
-	MaxWait             time.Duration // 单次 Poll/Fetch 的最大等待时长
-	RetryInitial        time.Duration // 消费处理失败或重建消费周期的初始退避时长
-	RetryMax            time.Duration // 消费处理失败指数退避的最大上限时长
-	RequireDurableTopic bool          // 是否强制校验预创建 Topic 的生产级持久化配置（min.insync.replicas / 副本数 / 禁用脏选主）
+	Brokers                 []string      // Kafka Broker 节点地址列表
+	Topic                   string        // 消息总线目标 Topic 名称
+	ConsumerGroup           string        // 消费者组名称
+	Partitions              int32         // 非严格模式下自动创建 Topic 时的默认分区数
+	MaxBatch                int           // 单次 PollRecords 最大拉取消息条数
+	ConversationConcurrency int           // 单消费周期所有分区共享的会话处理上限，0 保留分区内串行
+	MaxWait                 time.Duration // 单次 Poll/Fetch 的最大等待时长
+	RetryInitial            time.Duration // 消费处理失败或重建消费周期的初始退避时长
+	RetryMax                time.Duration // 消费处理失败指数退避的最大上限时长
+	RequireDurableTopic     bool          // 是否强制校验预创建 Topic 的生产级持久化配置（min.insync.replicas / 副本数 / 禁用脏选主）
 }
 
 // 选 StickyKeyPartitioner 而非轮询，是为了让同一 Key 在分区数不变时始终落到同一分区。
@@ -60,8 +61,8 @@ type partitionState struct {
 // producer 与所有后台消费协程共享 b.ctx 生命周期；Stop 先取消再等待 wg，保证不会在提交途中被关闭。
 // EventBus 封装基于 Kafka（franz-go）的生产者与支持分区生命周期回调、严格连续位点提交的消费者总线。
 type EventBus struct {
-	cfg      Config             // 消息总线配置副本
-	producer *kgo.Client        // 同步持久化生产者客户端（AllISRAcks）
+	cfg      Config      // 消息总线配置副本
+	producer *kgo.Client // 同步持久化生产者客户端（AllISRAcks）
 
 	ctx    context.Context    // 总线全局生命周期上下文
 	cancel context.CancelFunc // 停止总线所有消费循环的取消函数
@@ -229,11 +230,31 @@ func (b *EventBus) SubscribeWithLifecycle(
 	hooks domain.PartitionLifecycleHooks,
 	handler func(ctx context.Context, partition int32, partitionKey string, batch []domain.Message) error,
 ) error {
+	return b.subscribeInternal(ctx, hooks, nil, handler)
+}
+
+// SubscribeWithGroupBatch 启动支持跨会话组提交的消费者循环：同分区内多个互不相交的会话会按组批量提交，
+// 失败时自动回退到单会话回调以保持精确的写代数围栏与重试隔离。
+func (b *EventBus) SubscribeWithGroupBatch(
+	ctx context.Context,
+	hooks domain.PartitionLifecycleHooks,
+	groupHandler func(ctx context.Context, partition int32, groups []domain.PartitionConvBatch) error,
+	singleHandler func(ctx context.Context, partition int32, partitionKey string, batch []domain.Message) error,
+) error {
+	return b.subscribeInternal(ctx, hooks, groupHandler, singleHandler)
+}
+
+func (b *EventBus) subscribeInternal(
+	ctx context.Context,
+	hooks domain.PartitionLifecycleHooks,
+	groupHandler func(ctx context.Context, partition int32, groups []domain.PartitionConvBatch) error,
+	handler func(ctx context.Context, partition int32, partitionKey string, batch []domain.Message) error,
+) error {
 	// 将调用方 ctx 与总线全局 b.ctx 联动，任一方取消均终止消费循环
 	runCtx, cancel := context.WithCancel(ctx)
 	stopCancel := context.AfterFunc(b.ctx, cancel)
 	newCycle := func() (*consumerCycle, error) {
-		return b.newConsumerCycle(runCtx, hooks, handler)
+		return b.newConsumerCycle(runCtx, hooks, groupHandler, handler)
 	}
 	// 同步创建首个消费周期，确保配置/连接错误能立即返回给调用方
 	cycle, err := newCycle()
@@ -292,10 +313,12 @@ type cycleClient interface {
 // 防止撤销后的迟到结果写脏新分配的状态。
 // consumerCycle 表示单次消费者客户端生命周期，管理当前分配到的各分区状态、异步处理与连续位点提交。
 type consumerCycle struct {
-	client  cycleClient                                                       // 底层 Kafka 消费者客户端
-	ctx     context.Context                                                   // 本消费周期上下文（遇不可恢复围栏错误时主动取消触发重入组）
-	cancel  context.CancelFunc                                                // 终止本消费周期的取消函数
-	handler func(context.Context, int32, string, []domain.Message) error      // 业务批处理回调（入参含分区号、分区键与消息批次）
+	slots        chan struct{}
+	client       cycleClient                                                  // 底层 Kafka 消费者客户端
+	ctx          context.Context                                              // 本消费周期上下文（遇不可恢复围栏错误时主动取消触发重入组）
+	cancel       context.CancelFunc                                           // 终止本消费周期的取消函数
+	groupHandler func(context.Context, int32, []domain.PartitionConvBatch) error
+	handler      func(context.Context, int32, string, []domain.Message) error // 业务批处理回调（入参含分区号、分区键与消息批次）
 
 	mu    sync.Mutex                // 保护 parts 映射及其内部 partitionState 字段
 	parts map[int32]*partitionState // 当前本消费者持有的分区号 -> 分区状态
@@ -306,12 +329,16 @@ type consumerCycle struct {
 // 既保证分区表稳定，又不让长耗时 handler 饿死心跳。
 // newConsumerCycle 创建一个新的消费者周期，禁用自动提交、开启 Poll 期间阻塞 Rebalance，并注册完整的分区生命周期回调。
 func (b *EventBus) newConsumerCycle(ctx context.Context, hooks domain.PartitionLifecycleHooks,
+	groupHandler func(context.Context, int32, []domain.PartitionConvBatch) error,
 	handler func(context.Context, int32, string, []domain.Message) error,
 ) (*consumerCycle, error) {
 	cycleCtx, cancel := context.WithCancel(ctx)
 	c := &consumerCycle{
-		ctx: cycleCtx, cancel: cancel, handler: handler,
+		ctx: cycleCtx, cancel: cancel, groupHandler: groupHandler, handler: handler,
 		parts: make(map[int32]*partitionState),
+	}
+	if b.cfg.ConversationConcurrency > 0 {
+		c.slots = make(chan struct{}, b.cfg.ConversationConcurrency)
 	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(b.cfg.Brokers...),
@@ -436,7 +463,13 @@ func (c *consumerCycle) startPartitionBatch(cfg Config, part kgo.FetchTopicParti
 	c.mu.Unlock()
 
 	c.wg.Go(func() {
-		lastOK, err := processPartitionRecords(st.ctx, part.Records, cfg.RetryInitial, cfg.RetryMax,
+		var gh func(context.Context, []domain.PartitionConvBatch) error
+		if c.groupHandler != nil {
+			gh = func(ctx context.Context, groups []domain.PartitionConvBatch) error {
+				return c.groupHandler(ctx, part.Partition, groups)
+			}
+		}
+		lastOK, err := processPartitionRecordsWithGroup(st.ctx, part.Records, cfg.RetryInitial, cfg.RetryMax, c.slots, gh,
 			func(ctx context.Context, key string, batch []domain.Message) error {
 				return c.handler(ctx, part.Partition, key, batch)
 			})
@@ -503,17 +536,28 @@ func ProcessPartitionRecords(
 	retryInitial, retryMax time.Duration,
 	handler func(ctx context.Context, partitionKey string, batch []domain.Message) error,
 ) *kgo.Record {
-	last, _ := processPartitionRecords(ctx, records, retryInitial, retryMax, handler)
+	last, _ := processPartitionRecordsWithGroup(ctx, records, retryInitial, retryMax, nil, nil, handler)
 	return last
 }
 
-// 同一会话的记录按原始偏移量顺序聚合，不同会话组按首次出现顺序处理；一旦围栏错误立即整体停止，
-// 绝不越过失败批次提交更高位点。
-// processPartitionRecords 将同一分区拉取到的记录按会话分区键聚合分组，逐组执行 handler 并计算最高连续已完成记录。
 func processPartitionRecords(
 	ctx context.Context,
 	records []*kgo.Record,
 	retryInitial, retryMax time.Duration,
+	slots chan struct{},
+	handler func(context.Context, string, []domain.Message) error,
+) (*kgo.Record, error) {
+	return processPartitionRecordsWithGroup(ctx, records, retryInitial, retryMax, slots, nil, handler)
+}
+
+// 每个分区只允许一个在途批次。同键记录合并为一个有序任务，只有不同键可以并行。
+// 所有任务退出后由调用方统一计算连续完成的前缀，避免跨过未处理的记录。
+func processPartitionRecordsWithGroup(
+	ctx context.Context,
+	records []*kgo.Record,
+	retryInitial, retryMax time.Duration,
+	slots chan struct{},
+	groupHandler func(context.Context, []domain.PartitionConvBatch) error,
 	handler func(context.Context, string, []domain.Message) error,
 ) (*kgo.Record, error) {
 	if len(records) == 0 {
@@ -528,6 +572,7 @@ func processPartitionRecords(
 
 	// convGroup 聚合同一分区批次内属于同一个会话键的消息及其原始 Kafka 记录
 	type convGroup struct {
+		done bool
 		key  string           // 规范分区键（"<app_id>|<conv_id>"）
 		msgs []domain.Message // 反序列化后的领域消息切片（保持分区内原始顺序）
 		recs []*kgo.Record    // 对应的原始 Kafka 记录切片（用于标记完成位点）
@@ -558,33 +603,43 @@ func processPartitionRecords(
 		g.recs = append(g.recs, r)
 	}
 
-	// 2. 逐会话分组调用业务 handler；普通错误指数退避重试，围栏/所有权错误立即中止
-	var stopped error
-	for _, g := range groups {
+	// 2. 并发许可仅覆盖实际处理，退避重试不会占住其他分区的许可。
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	run := func(g *convGroup) {
 		backoff := retryInitial
 		for {
-			if stopped = ctx.Err(); stopped != nil {
-				goto done
+			if slots != nil {
+				select {
+				case slots <- struct{}{}:
+				case <-work.Done():
+					return
+				}
+			}
+			if work.Err() != nil {
+				if slots != nil {
+					<-slots
+				}
+				return
 			}
 			// 每次重试传递独立切片副本，防止 handler 内部原地修改影响后续重试
 			cp := make([]domain.Message, len(g.msgs))
 			copy(cp, g.msgs)
-			err := handler(ctx, g.key, cp)
-			if err == nil {
-				for _, r := range g.recs {
-					completedRec[r] = true
-				}
-				break
-			}
+			err := handler(work, g.key, cp)
 			// 失去写代数围栏或分区所有权：立即终止当前消费周期，绝不原地重试反抢代数！
 			if errors.Is(err, domain.ErrStaleWriterEpoch) || errors.Is(err, domain.ErrPartitionOwnershipLost) {
-				stopped = err
-				goto done
+				cancel(err)
+			}
+			if slots != nil {
+				<-slots
+			}
+			if err == nil {
+				g.done = true
+				return
 			}
 			select {
-			case <-ctx.Done():
-				stopped = ctx.Err()
-				goto done
+			case <-work.Done():
+				return
 			case <-time.After(backoff):
 				backoff *= 2
 				if backoff > retryMax {
@@ -594,7 +649,126 @@ func processPartitionRecords(
 		}
 	}
 
-done:
+	runChunk := func(chunk []*convGroup) {
+		if len(chunk) == 1 || groupHandler == nil {
+			for _, g := range chunk {
+				if work.Err() != nil {
+					return
+				}
+				run(g)
+			}
+			return
+		}
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			case <-work.Done():
+				return
+			}
+		}
+		if work.Err() != nil {
+			if slots != nil {
+				<-slots
+			}
+			return
+		}
+		batches := make([]domain.PartitionConvBatch, len(chunk))
+		for i, g := range chunk {
+			cp := make([]domain.Message, len(g.msgs))
+			copy(cp, g.msgs)
+			batches[i] = domain.PartitionConvBatch{PartitionKey: g.key, Msgs: cp}
+		}
+		err := groupHandler(work, batches)
+		if slots != nil {
+			<-slots
+		}
+		if err == nil {
+			for _, g := range chunk {
+				g.done = true
+			}
+			return
+		}
+		// 组提交遇到围栏失效、公会命令或瞬时异常时回退到单会话处理，保证错误精确隔离且不跳过任何失败记录。
+		for _, g := range chunk {
+			if work.Err() != nil {
+				return
+			}
+			run(g)
+		}
+	}
+
+	// 将同分区不同会话按固定规模切块进行跨会话组提交，同时受全局并发许可控制。
+	const maxGroupCommitConvs = 64
+	if groupHandler != nil && len(groups) > 1 {
+		var chunks [][]*convGroup
+		for i := 0; i < len(groups); i += maxGroupCommitConvs {
+			end := min(i+maxGroupCommitConvs, len(groups))
+			chunks = append(chunks, groups[i:end])
+		}
+		workers := min(len(chunks), max(1, cap(slots)))
+		if workers == 1 {
+			for _, ch := range chunks {
+				if work.Err() != nil {
+					break
+				}
+				runChunk(ch)
+			}
+		} else {
+			queue := make(chan []*convGroup, len(chunks))
+			for _, ch := range chunks {
+				queue <- ch
+			}
+			close(queue)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for ch := range queue {
+						if work.Err() != nil {
+							return
+						}
+						runChunk(ch)
+					}
+				})
+			}
+			wg.Wait()
+		}
+	} else {
+		// 单个任务只归一个协程所有。限制调度协程数量，避免按消息数量启动协程。
+		workers := min(len(groups), max(1, cap(slots)))
+		if workers == 1 {
+			for _, g := range groups {
+				if work.Err() != nil {
+					break
+				}
+				run(g)
+			}
+		} else if workers > 1 {
+			queue := make(chan *convGroup, len(groups))
+			for _, g := range groups {
+				queue <- g
+			}
+			close(queue)
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for g := range queue {
+						if work.Err() != nil {
+							return
+						}
+						run(g)
+					}
+				})
+			}
+			wg.Wait()
+		}
+	}
+	for _, g := range groups {
+		if g.done {
+			for _, r := range g.recs {
+				completedRec[r] = true
+			}
+		}
+	}
 	// 3. 按原始分区偏移量顺序扫描，仅推进到第一个未完成记录之前，严格保证绝不跨洞提交 offset
 	var highestContiguous *kgo.Record
 	for _, r := range records {
@@ -603,7 +777,7 @@ done:
 		}
 		highestContiguous = r
 	}
-	return highestContiguous, stopped
+	return highestContiguous, context.Cause(work)
 }
 
 // 停止顺序保证在途批处理有机会完成提交：先取消总线上下文，等 wg 中分区协程退出，最后关闭生产者。

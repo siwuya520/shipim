@@ -26,30 +26,34 @@ import (
 // 因此生产环境必须保证 RedisAddr、MySQLDSN、MongoURI、KafkaBrokers、EtcdEndpoints 真实可达。
 // RequireDurableKafka 不是连接参数，只决定是否强制校验 Kafka 持久化配置。
 type RealConfig struct {
-	RedisAddr           string   // Redis 服务地址（host:port）
-	MySQLDSN            string   // MySQL 数据源连接串（DSN）
-	MongoURI            string   // MongoDB 副本集或分片集群连接 URI
-	MongoDB             string   // MongoDB 目标数据库名
-	KafkaBrokers        []string // Kafka Broker 节点地址列表
-	KafkaTopic          string   // Kafka 消息总线主 Topic 名称
-	KafkaGroup          string   // Kafka 消费者组名称
-	RequireDurableKafka bool     // 是否强制校验 Kafka 生产级持久化配置（min.insync.replicas / 副本数 / 禁用脏选主）
-	EtcdEndpoints       []string // etcd 集群节点地址列表
-	EtcdPrefix          string   // etcd 网关服务注册的根前缀
+	RedisAddr                    string   // Redis 服务地址（host:port）
+	MySQLDSN                     string   // MySQL 数据源连接串（DSN）
+	MongoURI                     string   // MongoDB 副本集或分片集群连接 URI
+	MongoDB                      string   // MongoDB 目标数据库名
+	KafkaBrokers                 []string // Kafka Broker 节点地址列表
+	KafkaTopic                   string   // Kafka 消息总线主 Topic 名称
+	KafkaGroup                   string   // Kafka 消费者组名称
+	KafkaMaxBatch                int
+	KafkaConversationConcurrency int
+	RequireDurableKafka          bool     // 是否强制校验 Kafka 生产级持久化配置（min.insync.replicas / 副本数 / 禁用脏选主）
+	EtcdEndpoints                []string // etcd 集群节点地址列表
+	EtcdPrefix                   string   // etcd 网关服务注册的根前缀
 }
 
 // DefaultRealConfig 返回对接 deploy/docker-compose.yml 的默认配置，并支持通过环境变量覆盖。
 func DefaultRealConfig() RealConfig {
 	cfg := RealConfig{
-		RedisAddr:     envOr("SHIPIM_REDIS_ADDR", "127.0.0.1:6379"),
-		MySQLDSN:      envOr("SHIPIM_MYSQL_DSN", "root:shipim_dev_password@tcp(127.0.0.1:3306)/shipim?parseTime=true&charset=utf8mb4"),
-		MongoURI:      envOr("SHIPIM_MONGO_URI", "mongodb://127.0.0.1:27017"),
-		MongoDB:       envOr("SHIPIM_MONGO_DB", "shipim"),
-		KafkaBrokers:  strings.Split(envOr("SHIPIM_KAFKA_BROKERS", "127.0.0.1:19092"), ","),
-		KafkaTopic:    envOr("SHIPIM_KAFKA_TOPIC", "shipim.messages"),
-		KafkaGroup:    envOr("SHIPIM_KAFKA_GROUP", "shipim-transfer"),
-		EtcdEndpoints: strings.Split(envOr("SHIPIM_ETCD_ENDPOINTS", "127.0.0.1:2379"), ","),
-		EtcdPrefix:    envOr("SHIPIM_ETCD_PREFIX", etcdreg.DefaultPrefix),
+		RedisAddr:                    envOr("SHIPIM_REDIS_ADDR", "127.0.0.1:6379"),
+		MySQLDSN:                     envOr("SHIPIM_MYSQL_DSN", "root:shipim_dev_password@tcp(127.0.0.1:3306)/shipim?parseTime=true&charset=utf8mb4"),
+		MongoURI:                     envOr("SHIPIM_MONGO_URI", "mongodb://127.0.0.1:27017"),
+		MongoDB:                      envOr("SHIPIM_MONGO_DB", "shipim"),
+		KafkaBrokers:                 strings.Split(envOr("SHIPIM_KAFKA_BROKERS", "127.0.0.1:19092"), ","),
+		KafkaTopic:                   envOr("SHIPIM_KAFKA_TOPIC", "shipim.messages"),
+		KafkaGroup:                   envOr("SHIPIM_KAFKA_GROUP", "shipim-transfer"),
+		KafkaMaxBatch:                2000,
+		KafkaConversationConcurrency: 64,
+		EtcdEndpoints:                strings.Split(envOr("SHIPIM_ETCD_ENDPOINTS", "127.0.0.1:2379"), ","),
+		EtcdPrefix:                   envOr("SHIPIM_ETCD_PREFIX", etcdreg.DefaultPrefix),
 	}
 	return cfg
 }
@@ -116,13 +120,14 @@ func OpenReal(ctx context.Context, cfg RealConfig) (*RealBundle, error) {
 
 	// 4. Kafka（按 conv_id 分区保序的消息总线）
 	bus, err := kafkabus.NewEventBus(ctx, kafkabus.Config{
-		Brokers:             cfg.KafkaBrokers,
-		Topic:               cfg.KafkaTopic,
-		ConsumerGroup:       cfg.KafkaGroup,
-		RequireDurableTopic: cfg.RequireDurableKafka,
-		Partitions:          8,
-		MaxBatch:            100,
-		MaxWait:             15 * time.Millisecond,
+		Brokers:                 cfg.KafkaBrokers,
+		Topic:                   cfg.KafkaTopic,
+		ConsumerGroup:           cfg.KafkaGroup,
+		RequireDurableTopic:     cfg.RequireDurableKafka,
+		Partitions:              8,
+		MaxBatch:                cfg.KafkaMaxBatch,
+		ConversationConcurrency: cfg.KafkaConversationConcurrency,
+		MaxWait:                 10 * time.Millisecond,
 	})
 	if err != nil {
 		cleanupOnErr()

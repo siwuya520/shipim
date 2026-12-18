@@ -623,6 +623,498 @@ func (s *TimelineStore) CommitBatchTx(ctx context.Context, req domain.CommitBatc
 	return result, err
 }
 
+// ClaimWriterEpochs 在单次副本集事务内批量为多个互不相交的会话认领写代数（用于冷启动与批量接管分区）。
+// 仅对无需封口空洞的会话（新建文档或 allocated_seq <= committed_seq）执行批量认领；
+// 需要封口孤儿空洞的会话不在返回映射中，由调用方回退到单会话 ClaimWriterEpoch 处理。
+func (s *TimelineStore) ClaimWriterEpochs(ctx context.Context, convKeys []string) (map[string]uint64, error) {
+	if len(convKeys) == 0 {
+		return nil, nil
+	}
+	sks := make([]string, 0, len(convKeys))
+	ckBySK := make(map[string]domain.ConvKey, len(convKeys))
+	for _, k := range convKeys {
+		ck := domain.ParseConvKey(k)
+		sk := ck.String()
+		if _, exists := ckBySK[sk]; !exists {
+			ckBySK[sk] = ck
+			sks = append(sks, sk)
+		}
+	}
+	var claimed map[string]uint64
+	err := s.runInTxn(ctx, func(sc mongo.SessionContext) error {
+		cur, err := s.heads.Find(sc, bson.M{"_id": bson.M{"$in": sks}})
+		if err != nil {
+			return err
+		}
+		existing := make(map[string]ConvHeadDocument, len(sks))
+		for cur.Next(sc) {
+			var doc ConvHeadDocument
+			if err := cur.Decode(&doc); err != nil {
+				_ = cur.Close(sc)
+				return err
+			}
+			existing[doc.ID] = doc
+		}
+		if err := cur.Err(); err != nil {
+			_ = cur.Close(sc)
+			return err
+		}
+		_ = cur.Close(sc)
+
+		now := time.Now().Unix()
+		models := make([]mongo.WriteModel, 0, len(sks))
+		out := make(map[string]uint64, len(sks))
+		for _, sk := range sks {
+			doc, ok := existing[sk]
+			if ok && doc.AllocatedSeq > doc.CommittedSeq {
+				// 该会话存在已发号未提交区间，交由单会话 ClaimWriterEpoch 走完整封口逻辑
+				continue
+			}
+			ck := ckBySK[sk]
+			if ok {
+				models = append(models, mongo.NewUpdateOneModel().
+					SetFilter(bson.M{"_id": sk, "writer_epoch": doc.WriterEpoch}).
+					SetUpdate(bson.M{
+						"$inc": bson.M{"writer_epoch": uint64(1), "write_version": uint64(1)},
+						"$set": bson.M{"updated_at": now},
+					}))
+				out[sk] = doc.WriterEpoch + 1
+			} else {
+				models = append(models, mongo.NewUpdateOneModel().
+					SetFilter(bson.M{"_id": sk}).
+					SetUpdate(bson.M{
+						"$inc": bson.M{"writer_epoch": uint64(1), "write_version": uint64(1)},
+						"$set": bson.M{"updated_at": now},
+						"$setOnInsert": bson.M{
+							"app_id":          ck.AppID,
+							"conv_id":         ck.ConvID,
+							"allocated_seq":   int64(0),
+							"committed_seq":   int64(0),
+							"projected_seq":   int64(0),
+							"written_max_seq": int64(0),
+						},
+					}).
+					SetUpsert(true))
+				out[sk] = 1
+			}
+		}
+		if len(models) > 0 {
+			res, err := s.heads.BulkWrite(sc, models, options.BulkWrite().SetOrdered(false))
+			if err != nil {
+				return err
+			}
+			if res.MatchedCount+res.UpsertedCount != int64(len(models)) {
+				return domain.ErrStaleWriterEpoch
+			}
+		}
+		claimed = out
+		return nil
+	})
+	return claimed, err
+}
+
+// CommitMultiBatchTx 在单次副本集事务内合并提交同一 Kafka 分区内多个互不相交会话的消息批次（Group Commit），
+// 保留完整的 Snapshot 读、Majority 写、writer_epoch 围栏、去重绑定与槽位 Write-Once 语义。
+// 若批次中任一会话出现写代数失效或异常，整个事务回滚并返回错误，由调用方回退到单会话 CommitBatchTx 精确隔离。
+func (s *TimelineStore) CommitMultiBatchTx(ctx context.Context, reqs []domain.CommitBatchReq) ([]domain.CommitBatchResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if len(reqs) == 1 {
+		r, err := s.CommitBatchTx(ctx, reqs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []domain.CommitBatchResult{r}, nil
+	}
+
+	type preparedReq struct {
+		req   domain.CommitBatchReq
+		ck    domain.ConvKey
+		sk    string
+	}
+	prep := make([]preparedReq, len(reqs))
+	sks := make([]string, 0, len(reqs))
+	seenConv := make(map[string]struct{}, len(reqs))
+	for i, req := range reqs {
+		ck := domain.NewConvKey(req.AppID, req.ConvID)
+		sk := ck.String()
+		if _, dup := seenConv[sk]; dup {
+			return nil, errors.New("duplicate conversation in multi-batch commit")
+		}
+		seenConv[sk] = struct{}{}
+		prep[i] = preparedReq{req: req, ck: ck, sk: sk}
+		sks = append(sks, sk)
+	}
+
+	var results []domain.CommitBatchResult
+	err := s.runInTxn(ctx, func(sc mongo.SessionContext) error {
+		// 1. 一次批量读取所有会话头文档
+		headCur, err := s.heads.Find(sc, bson.M{"_id": bson.M{"$in": sks}})
+		if err != nil {
+			return err
+		}
+		headMap := make(map[string]ConvHeadDocument, len(sks))
+		for headCur.Next(sc) {
+			var doc ConvHeadDocument
+			if err := headCur.Decode(&doc); err != nil {
+				_ = headCur.Close(sc)
+				return err
+			}
+			headMap[doc.ID] = doc
+		}
+		if err := headCur.Err(); err != nil {
+			_ = headCur.Close(sc)
+			return err
+		}
+		_ = headCur.Close(sc)
+
+		// 校验各会话写代数并收集全部待查重绑定 ID
+		type convWork struct {
+			ck            domain.ConvKey
+			sk            string
+			req           domain.CommitBatchReq
+			head          ConvHeadDocument
+			headExists    bool
+			prevReadable  int64
+			prevProjected int64
+			unique        []domain.Message
+		}
+		works := make([]convWork, len(prep))
+		var allIdxDocIDs []string
+
+		for i, p := range prep {
+			head, exists := headMap[p.sk]
+			if p.req.WriterEpoch > 0 {
+				if !exists || head.WriterEpoch != p.req.WriterEpoch {
+					return domain.ErrStaleWriterEpoch
+				}
+			} else if exists && head.WriterEpoch != 0 {
+				return domain.ErrStaleWriterEpoch
+			}
+			if head.WrittenMaxSeq < head.CommittedSeq {
+				head.WrittenMaxSeq = head.CommittedSeq
+			}
+			if head.AllocatedSeq < head.WrittenMaxSeq {
+				head.AllocatedSeq = head.WrittenMaxSeq
+			}
+			unique := make([]domain.Message, 0, len(p.req.Msgs))
+			seen := make(map[string]struct{}, len(p.req.Msgs))
+			for _, m := range p.req.Msgs {
+				if m.GuildCommand != nil {
+					return errors.New("guild command in message batch")
+				}
+				m.GuildVersion = head.Guild.MemberVersion
+				m.HotPush = head.Guild.Hot
+				m.AppID = p.ck.AppID
+				m.ConvID = p.ck.ConvID
+				dk := domain.MessageDedupKey(m)
+				if dk != "" {
+					if _, dup := seen[dk]; dup {
+						continue
+					}
+					seen[dk] = struct{}{}
+					allIdxDocIDs = append(allIdxDocIDs, msgIndexDocID(p.ck, dk))
+				}
+				unique = append(unique, m)
+			}
+			works[i] = convWork{
+				ck:            p.ck,
+				sk:            p.sk,
+				req:           p.req,
+				head:          head,
+				headExists:    exists,
+				prevReadable:  head.CommittedSeq,
+				prevProjected: head.ProjectedSeq,
+				unique:        unique,
+			}
+		}
+
+		// 2. 一次批量查询所有去重绑定文档
+		boundByID := make(map[string]msgIndexDoc, len(allIdxDocIDs))
+		if len(allIdxDocIDs) > 0 {
+			idxCur, err := s.msgIndex.Find(sc, bson.M{"_id": bson.M{"$in": allIdxDocIDs}})
+			if err != nil {
+				return err
+			}
+			for idxCur.Next(sc) {
+				var doc msgIndexDoc
+				if err := idxCur.Decode(&doc); err != nil {
+					_ = idxCur.Close(sc)
+					return err
+				}
+				boundByID[doc.ID] = doc
+			}
+			if err := idxCur.Err(); err != nil {
+				_ = idxCur.Close(sc)
+				return err
+			}
+			_ = idxCur.Close(sc)
+		}
+
+		now := time.Now().Unix()
+		nowMs := time.Now().UnixMilli()
+		var initBucketModels []mongo.WriteModel
+		var slotModels []mongo.WriteModel
+		var idxModels []mongo.WriteModel
+		headModels := make([]mongo.WriteModel, 0, len(works))
+		out := make([]domain.CommitBatchResult, len(works))
+
+		// 3. 逐会话在内存中发号、组装同桶合并写模型与会话头更新模型
+		for i := range works {
+			w := &works[i]
+			if len(w.unique) == 0 {
+				continue
+			}
+			allocSeq := w.head.AllocatedSeq
+			for j := range w.unique {
+				m := &w.unique[j]
+				dk := domain.MessageDedupKey(*m)
+				if dk != "" {
+					docID := msgIndexDocID(w.ck, dk)
+					if existing, ok := boundByID[docID]; ok && existing.Seq > 0 {
+						m.Seq = existing.Seq
+						if existing.ServerMsgID > 0 {
+							m.ServerMsgID = existing.ServerMsgID
+						}
+						if !existing.Written {
+							idxModels = append(idxModels, mongo.NewUpdateOneModel().
+								SetFilter(bson.M{"_id": docID}).
+								SetUpdate(bson.M{"$set": bson.M{"written": true}}))
+						}
+						continue
+					}
+				}
+				if m.Seq <= 0 {
+					allocSeq++
+					m.Seq = allocSeq
+				} else if m.Seq > allocSeq {
+					allocSeq = m.Seq
+				}
+				if dk != "" {
+					idxModels = append(idxModels, mongo.NewUpdateOneModel().
+						SetFilter(bson.M{"_id": msgIndexDocID(w.ck, dk)}).
+						SetUpdate(bson.M{
+							"$set": bson.M{"written": true},
+							"$setOnInsert": bson.M{
+								"app_id":        w.ck.AppID,
+								"conv_id":       w.ck.ConvID,
+								"dedup_key":     dk,
+								"server_msg_id": m.ServerMsgID,
+								"seq":           m.Seq,
+								"created_at":    now,
+							},
+						}).
+						SetUpsert(true))
+				}
+			}
+
+			sort.SliceStable(w.unique, func(a, b int) bool {
+				return w.unique[a].Seq < w.unique[b].Seq
+			})
+
+			// 按桶聚合并合并同桶新增槽位写入；已有当前桶且无 SkipRanges 时跳过冗余 $setOnInsert
+			prevWrittenMax := w.head.WrittenMaxSeq
+			prevBucketIdx := int64(-1)
+			if prevWrittenMax > 0 && len(w.head.SkipRanges) == 0 {
+				prevBucketIdx = (prevWrittenMax - 1) / BucketSize
+			}
+			type bucketGroup struct {
+				docID    string
+				bIdx     int64
+				allFresh bool
+				msgs     []domain.Message
+			}
+			var bGroups []*bucketGroup
+			bGroupMap := make(map[string]*bucketGroup)
+			batchSeqSet := make(map[int64]bool, len(w.unique))
+			maxBatchSeq := prevWrittenMax
+
+			for _, m := range w.unique {
+				if m.Seq <= 0 {
+					continue
+				}
+				batchSeqSet[m.Seq] = true
+				if m.Seq > maxBatchSeq {
+					maxBatchSeq = m.Seq
+				}
+				docID, bIdx, _ := BucketID(w.sk, m.Seq)
+				bg, exists := bGroupMap[docID]
+				if !exists {
+					bg = &bucketGroup{docID: docID, bIdx: bIdx, allFresh: true}
+					bGroupMap[docID] = bg
+					bGroups = append(bGroups, bg)
+				}
+				if m.Seq <= prevWrittenMax {
+					bg.allFresh = false
+				}
+				bg.msgs = append(bg.msgs, m)
+			}
+
+			for _, bg := range bGroups {
+				if bg.bIdx != prevBucketIdx {
+					initBucketModels = append(initBucketModels, mongo.NewUpdateOneModel().
+						SetFilter(bson.M{"_id": bg.docID}).
+						SetUpdate(bson.M{
+							"$setOnInsert": bson.M{
+								"app_id":     w.ck.AppID,
+								"conv_id":    w.ck.ConvID,
+								"bucket_idx": bg.bIdx,
+							},
+						}).
+						SetUpsert(true))
+				}
+				if bg.allFresh && len(bg.msgs) > 1 {
+					// 同桶多条全新槽位合并为单次 Write-Once UpdateOne
+					filter := bson.M{"_id": bg.docID}
+					setSlots := make(bson.M, len(bg.msgs))
+					minS, maxS := bg.msgs[0].Seq, bg.msgs[0].Seq
+					for _, m := range bg.msgs {
+						_, _, slot := BucketID(w.sk, m.Seq)
+						slotKey := fmt.Sprintf("msgs.%d", slot)
+						filter[slotKey] = bson.M{"$exists": false}
+						setSlots[slotKey] = toStoredMsg(m)
+						if m.Seq < minS {
+							minS = m.Seq
+						}
+						if m.Seq > maxS {
+							maxS = m.Seq
+						}
+					}
+					slotModels = append(slotModels, mongo.NewUpdateOneModel().
+						SetFilter(filter).
+						SetUpdate(bson.M{
+							"$set": setSlots,
+							"$min": bson.M{"min_seq": minS},
+							"$max": bson.M{"max_seq": maxS},
+						}).
+						SetUpsert(false))
+				} else {
+					for _, m := range bg.msgs {
+						_, _, slot := BucketID(w.sk, m.Seq)
+						slotKey := fmt.Sprintf("msgs.%d", slot)
+						slotModels = append(slotModels, mongo.NewUpdateOneModel().
+							SetFilter(bson.M{
+								"_id":   bg.docID,
+								slotKey: bson.M{"$exists": false},
+							}).
+							SetUpdate(bson.M{
+								"$set": bson.M{slotKey: toStoredMsg(m)},
+								"$min": bson.M{"min_seq": m.Seq},
+								"$max": bson.M{"max_seq": m.Seq},
+							}).
+							SetUpsert(false))
+					}
+				}
+			}
+
+			w.head.AllocatedSeq = allocSeq
+			w.head.WrittenMaxSeq = maxBatchSeq
+			newReadable, prunedSkips, err := s.computeNextReadable(sc, w.sk, w.head, batchSeqSet)
+			if err != nil {
+				return err
+			}
+			w.head.CommittedSeq = newReadable
+			w.head.SkipRanges = prunedSkips
+
+			setFields := bson.M{
+				"allocated_seq":   w.head.AllocatedSeq,
+				"written_max_seq": w.head.WrittenMaxSeq,
+				"committed_seq":   w.head.CommittedSeq,
+				"skip_ranges":     w.head.SkipRanges,
+				"updated_at":      now,
+			}
+			if w.head.CommittedSeq > w.head.ProjectedSeq && w.head.ProjectionDueAt == 0 {
+				setFields["projection_due_at"] = nowMs
+			}
+			if w.req.DiffusionMode != 0 {
+				setFields["diffusion_mode"] = w.req.DiffusionMode
+			}
+			if w.req.UpdateHeadSummary {
+				for _, m := range w.unique {
+					if m.Seq > w.prevReadable && m.Seq <= w.head.CommittedSeq && m.Seq > w.head.LastMsgSeq {
+						w.head.LastMsgSeq = m.Seq
+						w.head.LastMsgBrief = domain.MakeMsgBrief(m)
+						w.head.LastMsgTimeMs = m.CreatedAtMs
+					}
+				}
+				setFields["last_msg_seq"] = w.head.LastMsgSeq
+				setFields["last_msg_brief"] = w.head.LastMsgBrief
+				setFields["last_msg_time_ms"] = w.head.LastMsgTimeMs
+			}
+
+			if w.req.WriterEpoch > 0 {
+				headModels = append(headModels, mongo.NewUpdateOneModel().
+					SetFilter(bson.M{"_id": w.sk, "writer_epoch": w.req.WriterEpoch}).
+					SetUpdate(bson.M{
+						"$inc": bson.M{"write_version": uint64(1)},
+						"$set": setFields,
+					}))
+			} else {
+				headModels = append(headModels, mongo.NewUpdateOneModel().
+					SetFilter(bson.M{
+						"_id": w.sk,
+						"$or": bson.A{
+							bson.M{"writer_epoch": bson.M{"$exists": false}},
+							bson.M{"writer_epoch": uint64(0)},
+						},
+					}).
+					SetUpdate(bson.M{
+						"$inc": bson.M{"write_version": uint64(1)},
+						"$set": setFields,
+						"$setOnInsert": bson.M{
+							"app_id":        w.ck.AppID,
+							"conv_id":       w.ck.ConvID,
+							"projected_seq": int64(0),
+							"writer_epoch":  uint64(0),
+						},
+					}).
+					SetUpsert(true))
+			}
+
+			out[i] = domain.CommitBatchResult{
+				Committed:     w.unique,
+				PrevReadable:  w.prevReadable,
+				NewReadable:   w.head.CommittedSeq,
+				PrevProjected: w.prevProjected,
+				NewProjected:  w.head.ProjectedSeq,
+			}
+		}
+
+		// 4. 批量落桶（先建新桶再写槽位）
+		if len(initBucketModels) > 0 {
+			if _, err := s.buckets.BulkWrite(sc, initBucketModels, options.BulkWrite().SetOrdered(false)); err != nil {
+				return err
+			}
+		}
+		if len(slotModels) > 0 {
+			if _, err := s.buckets.BulkWrite(sc, slotModels, options.BulkWrite().SetOrdered(false)); err != nil {
+				return err
+			}
+		}
+		// 5. 批量写去重绑定表
+		if len(idxModels) > 0 {
+			if _, err := s.msgIndex.BulkWrite(sc, idxModels, options.BulkWrite().SetOrdered(false)); err != nil {
+				return err
+			}
+		}
+		// 6. 一次性带 writer_epoch 条件更新全部会话头并形成文档级写锁冲突
+		if len(headModels) > 0 {
+			res, err := s.heads.BulkWrite(sc, headModels, options.BulkWrite().SetOrdered(false))
+			if err != nil {
+				return err
+			}
+			if res.MatchedCount+res.UpsertedCount != int64(len(headModels)) {
+				return domain.ErrStaleWriterEpoch
+			}
+		}
+
+		results = out
+		return nil
+	})
+	return results, err
+}
+
 // ClaimWriterEpoch 由新接管 Kafka 分区的 Transfer 消费者调用：原子递增会话写代数以 fencing 旧消费者，
 // 并把 (committed_seq, sealBeforeSeq] 内既无消息绑定又无槽位的空洞登记为 SkipRanges，防止可读水位永久卡住。
 func (s *TimelineStore) ClaimWriterEpoch(ctx context.Context, convKey string, sealBeforeSeq int64) (uint64, error) {

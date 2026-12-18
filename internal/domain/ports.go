@@ -165,6 +165,12 @@ type EventBus interface {
 	Subscribe(ctx context.Context, handler func(ctx context.Context, partitionKey string, batch []Message) error) error
 }
 
+// PartitionConvBatch 表示单个 Kafka 分区批次内按会话键聚合的一组有序消息，供跨会话组提交使用。
+type PartitionConvBatch struct {
+	PartitionKey string
+	Msgs         []Message
+}
+
 // RebalanceAwareEventBus 扩展分区所有权感知能力，将 Kafka 分区分配/撤销/丢失直接绑定至下游写代数管理。
 type RebalanceAwareEventBus interface {
 	EventBus
@@ -173,6 +179,18 @@ type RebalanceAwareEventBus interface {
 		ctx context.Context,
 		hooks PartitionLifecycleHooks,
 		handler func(ctx context.Context, partition int32, partitionKey string, batch []Message) error,
+	) error
+}
+
+// GroupBatchEventBus 在 RebalanceAwareEventBus 基础上支持将同分区内多个互不相交的会话合并为一组批量提交，
+// 失败时自动回退到单会话回调以保持精确隔离与写代数围栏。
+type GroupBatchEventBus interface {
+	RebalanceAwareEventBus
+	SubscribeWithGroupBatch(
+		ctx context.Context,
+		hooks PartitionLifecycleHooks,
+		groupHandler func(ctx context.Context, partition int32, groups []PartitionConvBatch) error,
+		singleHandler func(ctx context.Context, partition int32, partitionKey string, batch []Message) error,
 	) error
 }
 

@@ -63,7 +63,8 @@ type cachedGroupRoute struct {
 // Config 配置群分发阈值、异步推送队列、Sharded Actor 批聚合窗口、路由缓存 TTL 与后台摘要投影补偿间隔。
 type Config struct {
 	LargeGroupThreshold        int           // 大群判定人数阈值，<=0 时取全局默认值
-	ActorShards                int           // Sharded Actor 分片数，决定并发协程与提交队列数量
+	ActorShards                int           // 大群聚合协程数
+	CommitShards               int           // 在线推送分片数，未配置时沿用 ActorShards
 	CommitQueueSize            int           // 每个分片提交队列容量（批次），满即丢批
 	ChangeMergerBatch          int           // 双阈值刷批的条数阈值
 	ChangeMergerWait           time.Duration // 双阈值刷批的等待时长上限
@@ -111,8 +112,13 @@ type Dispatcher struct {
 	unsubRoutes  func()                            // 路由变更订阅的取消函数
 	metrics      Metrics                           // 各类原子计数指标
 
-	timelineMu sync.RWMutex               // 保护 timeline 绑定状态
-	projLocks  [projLockShards]sync.Mutex // 按 ConvKey 分片的投影锁：同会话实时/补偿严格互斥，不同会话 256 路并行
+	timelineMu  sync.RWMutex               // 保护 timeline 绑定状态
+	projLocks   [projLockShards]sync.Mutex // 按 ConvKey 分片的投影锁：同会话实时/补偿严格互斥，不同会话 256 路并行
+	projQueue   chan domain.ConvKey        // 事件驱动摘要投影去重队列
+	projMu      sync.Mutex                 // 保护 projQueued / projActive / projResched
+	projQueued  map[domain.ConvKey]struct{}
+	projActive  map[domain.ConvKey]struct{}
+	projResched map[domain.ConvKey]struct{}
 
 	policyMu sync.RWMutex                // 保护 policies
 	policies map[string]domain.AppPolicy // appID -> 该租户的分发策略
@@ -135,6 +141,9 @@ func NewDispatcher(cfg Config, convs domain.ConvStore, routes domain.RouteStore,
 	if cfg.ActorShards <= 0 {
 		cfg.ActorShards = 16
 	}
+	if cfg.CommitShards <= 0 {
+		cfg.CommitShards = cfg.ActorShards
+	}
 	if cfg.CommitQueueSize <= 0 {
 		cfg.CommitQueueSize = defaultCommitQueueSize
 	}
@@ -156,9 +165,13 @@ func NewDispatcher(cfg Config, convs domain.ConvStore, routes domain.RouteStore,
 		convs:          convs,
 		routes:         routes,
 		gateways:       gateways,
-		commitShards:   make([]chan committedBatchTask, cfg.ActorShards),
+		commitShards:   make([]chan committedBatchTask, cfg.CommitShards),
 		commitCtx:      cCtx,
 		commitCancel:   cCancel,
+		projQueue:      make(chan domain.ConvKey, 16384),
+		projQueued:     make(map[domain.ConvKey]struct{}),
+		projActive:     make(map[domain.ConvKey]struct{}),
+		projResched:    make(map[domain.ConvKey]struct{}),
 		policies:       make(map[string]domain.AppPolicy),
 		groupMetaCache: make(map[domain.ConvKey]domain.GroupMeta),
 		routeCache:     make(map[domain.ConvKey]*cachedGroupRoute),
@@ -196,6 +209,11 @@ func (d *Dispatcher) StartProjectionRecovery(timeline domain.TimelineStore) {
 	if alreadyStarted {
 		return
 	}
+	const projWorkers = 32
+	for range projWorkers {
+		d.commitWG.Add(1)
+		go d.runProjectionWorker(timeline)
+	}
 	d.commitWG.Add(1)
 	go func() {
 		defer d.commitWG.Done()
@@ -205,7 +223,7 @@ func (d *Dispatcher) StartProjectionRecovery(timeline domain.TimelineStore) {
 		for {
 			select {
 			case <-ticker.C:
-				if _, err := d.RecoverPendingProjections(d.commitCtx, 64); err != nil &&
+				if _, err := d.RecoverPendingProjections(d.commitCtx, 256); err != nil &&
 					d.commitCtx.Err() == nil && time.Since(lastErrorLog) >= 5*time.Second {
 					log.Printf("conversation projection: %v", err)
 					lastErrorLog = time.Now()
@@ -215,6 +233,86 @@ func (d *Dispatcher) StartProjectionRecovery(timeline domain.TimelineStore) {
 			}
 		}
 	}()
+}
+
+// NotifyProjectionPending 在消息提交成功后由 Transfer 主动唤醒摘要投影协程；
+// 同一会话短时间内的多次提交会自动合并为一次投影，绝不阻塞落库主链路。
+func (d *Dispatcher) NotifyProjectionPending(appID, convID string) {
+	if d.commitCtx.Err() != nil {
+		return
+	}
+	ck := domain.NewConvKey(appID, convID)
+	d.projMu.Lock()
+	if _, active := d.projActive[ck]; active {
+		d.projResched[ck] = struct{}{}
+		d.projMu.Unlock()
+		return
+	}
+	if _, queued := d.projQueued[ck]; queued {
+		d.projMu.Unlock()
+		return
+	}
+	select {
+	case d.projQueue <- ck:
+		d.projQueued[ck] = struct{}{}
+	default:
+		// 队列满时交由后台扫描兜底，不反压落库主链路
+	}
+	d.projMu.Unlock()
+}
+
+func (d *Dispatcher) runProjectionWorker(tl domain.TimelineStore) {
+	defer d.commitWG.Done()
+	for {
+		select {
+		case ck := <-d.projQueue:
+			d.drainProjectionKey(tl, ck)
+		case <-d.commitCtx.Done():
+			return
+		}
+	}
+}
+
+func (d *Dispatcher) drainProjectionKey(tl domain.TimelineStore, ck domain.ConvKey) {
+	d.projMu.Lock()
+	delete(d.projQueued, ck)
+	d.projActive[ck] = struct{}{}
+	d.projMu.Unlock()
+
+	defer func() {
+		d.projMu.Lock()
+		delete(d.projActive, ck)
+		_, needMore := d.projResched[ck]
+		delete(d.projResched, ck)
+		if needMore && d.commitCtx.Err() == nil {
+			select {
+			case d.projQueue <- ck:
+				d.projQueued[ck] = struct{}{}
+			default:
+			}
+		}
+		d.projMu.Unlock()
+	}()
+
+	sk := ck.String()
+	for d.commitCtx.Err() == nil {
+		attempt, cancel := context.WithTimeout(d.commitCtx, 2*time.Second)
+		head, err := tl.GetConvHeadMeta(attempt, sk)
+		cancel()
+		if err != nil || head.ReadableSeq <= head.ProjectedSeq {
+			return
+		}
+		if err := d.recoverProjection(d.commitCtx, tl, head); err != nil {
+			postCtx, pCancel := context.WithTimeout(d.commitCtx, time.Second)
+			_ = tl.PostponeProjection(postCtx, sk, head.ProjectedSeq, time.Now().Add(time.Second))
+			pCancel()
+			return
+		}
+		d.metrics.RecoveredProjections.Add(1)
+		if head.ReadableSeq-head.ProjectedSeq <= 200 {
+			return
+		}
+	}
 }
 
 // projLockFor 返回按 ConvKey 哈希的分片互斥锁：保证同一会话实时投影与后台补偿投影严格串行，同时允许不同会话高并发执行。
@@ -449,10 +547,32 @@ func (d *Dispatcher) projectRangeLocked(ctx context.Context, appID, convID strin
 		}
 		last := msgs[len(msgs)-1]
 		brief := makeBrief(last)
-		for _, uid := range []uint64{u1, u2} {
-			st, exists, err := d.convs.GetUserConvState(ctx, normApp, uid, convID)
+		type privateConvStateBatchReader interface {
+			GetPrivateConvStates(ctx context.Context, appID string, u1, u2 uint64, convID string) (map[uint64]domain.UserConvState, error)
+		}
+		var batchStates map[uint64]domain.UserConvState
+		if br, ok := d.convs.(privateConvStateBatchReader); ok {
+			var err error
+			batchStates, err = br.GetPrivateConvStates(ctx, normApp, u1, u2, convID)
 			if err != nil {
 				return err
+			}
+		}
+		type privateSummaryPairApplier interface {
+			ApplyPrivateSummaryPair(ctx context.Context, m1, m2 domain.ConvSummaryMutation) (int64, error)
+		}
+		var muts []domain.ConvSummaryMutation
+		for _, uid := range []uint64{u1, u2} {
+			var st domain.UserConvState
+			var exists bool
+			if batchStates != nil {
+				st, exists = batchStates[uid]
+			} else {
+				var err error
+				st, exists, err = d.convs.GetUserConvState(ctx, normApp, uid, convID)
+				if err != nil {
+					return err
+				}
 			}
 			if exists && st.SummarySeq >= toSeq { // 成员级幂等：已投影到该位点则跳过，重放不会双计
 				continue
@@ -467,7 +587,7 @@ func (d *Dispatcher) projectRangeLocked(ctx context.Context, appID, convID strin
 					advRead = m.Seq
 				}
 			}
-			if err := d.applyConvSummary(ctx, domain.ConvSummaryMutation{
+			muts = append(muts, domain.ConvSummaryMutation{
 				AppID:             normApp,
 				UserID:            uid,
 				ConvID:            convID,
@@ -479,7 +599,19 @@ func (d *Dispatcher) projectRangeLocked(ctx context.Context, appID, convID strin
 				LastMsgBrief:      brief,
 				LastMsgTimeMs:     last.CreatedAtMs,
 				AdvanceSenderRead: advRead,
-			}); err != nil {
+			})
+		}
+		if len(muts) == 2 && u1 != u2 {
+			if pa, ok := d.convs.(privateSummaryPairApplier); ok {
+				if n, err := pa.ApplyPrivateSummaryPair(ctx, muts[0], muts[1]); err != nil {
+					return err
+				} else if n == 2 {
+					return nil
+				}
+			}
+		}
+		for _, mut := range muts {
+			if err := d.applyConvSummary(ctx, mut); err != nil {
 				return err
 			}
 		}
@@ -651,7 +783,15 @@ func (d *Dispatcher) groupMetaForHeader(ctx context.Context, gh domain.GroupHead
 	return gm, true, nil
 }
 
-// OnCommittedBatch 实现异步非阻塞在线推送投递（若直接作为独立组件被单测调用而未经 Transfer，兜底异步触发一次幂等摘要投影）。
+// 数字相邻的私聊 ID 在 FNV 低位上偏斜明显。将整个 32 位哈希等比例映射到队列，
+// 同一租户、同一会话仍只由一个协程按提交顺序处理。此映射与 Kafka 分区无关。
+func pushShard(key string, count int) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return int(uint64(h.Sum32()) * uint64(count) >> 32)
+}
+
+// OnCommittedBatch 实现异步非阻塞在线推送投递。
 func (d *Dispatcher) OnCommittedBatch(_ context.Context, convID string, msgs []domain.Message) {
 	if len(msgs) == 0 {
 		return
@@ -664,9 +804,7 @@ func (d *Dispatcher) OnCommittedBatch(_ context.Context, convID string, msgs []d
 	copy(cp, msgs)
 
 	sk := domain.ScopedConvID(appID, convID)
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(sk))
-	idx := h.Sum32() % uint32(len(d.commitShards))
+	idx := pushShard(sk, len(d.commitShards))
 
 	select {
 	case d.commitShards[idx] <- committedBatchTask{appID: appID, convID: convID, msgs: cp}:

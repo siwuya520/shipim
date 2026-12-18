@@ -53,11 +53,16 @@ func main() {
 	kafkaBrokers := flag.String("kafka", strings.Join(def.KafkaBrokers, ","), "comma-separated Kafka brokers")
 	kafkaTopic := flag.String("kafka-topic", def.KafkaTopic, "Kafka messages topic")
 	kafkaGroup := flag.String("kafka-group", def.KafkaGroup, "Kafka consumer group")
+	kafkaBatch := flag.Int("kafka-max-batch", def.KafkaMaxBatch, "maximum records per poll")
+	kafkaConcurrency := flag.Int("kafka-concurrency", def.KafkaConversationConcurrency, "concurrent conversations across all partitions (0: serial within each partition)")
 	etcdEndpoints := flag.String("etcd", strings.Join(def.EtcdEndpoints, ","), "comma-separated etcd endpoints")
 	etcdPrefix := flag.String("etcd-prefix", def.EtcdPrefix, "etcd gateway key prefix")
 	dev := flag.Bool("dev", os.Getenv("SHIPIM_DEV_MODE") == "1", "enable local development defaults")
 	routeTTL := flag.Duration("route-cache-ttl", 10*time.Second, "Roomwire route cache lifetime")
 	flag.Parse()
+	if *kafkaConcurrency < 0 || *kafkaBatch < 1 {
+		log.Fatal("kafka-concurrency must be non-negative and kafka-max-batch positive")
+	}
 	servesMsgCore := *role == "all" || *role == "msgcore"
 	if servesMsgCore {
 		nodeIDSet := false
@@ -88,16 +93,18 @@ func main() {
 
 	// 组装真实基础设施配置并一次性打开 Redis/MySQL/MongoDB/Kafka/etcd 连接
 	cfg := infra.RealConfig{
-		RedisAddr:           *redisAddr,
-		MySQLDSN:            *mysqlDSN,
-		MongoURI:            *mongoURI,
-		MongoDB:             *mongoDB,
-		KafkaBrokers:        splitCSV(*kafkaBrokers),
-		KafkaTopic:          *kafkaTopic,
-		KafkaGroup:          *kafkaGroup,
-		RequireDurableKafka: !*dev,
-		EtcdEndpoints:       splitCSV(*etcdEndpoints),
-		EtcdPrefix:          *etcdPrefix,
+		RedisAddr:                    *redisAddr,
+		MySQLDSN:                     *mysqlDSN,
+		MongoURI:                     *mongoURI,
+		MongoDB:                      *mongoDB,
+		KafkaBrokers:                 splitCSV(*kafkaBrokers),
+		KafkaTopic:                   *kafkaTopic,
+		KafkaGroup:                   *kafkaGroup,
+		KafkaMaxBatch:                *kafkaBatch,
+		KafkaConversationConcurrency: *kafkaConcurrency,
+		RequireDurableKafka:          !*dev,
+		EtcdEndpoints:                splitCSV(*etcdEndpoints),
+		EtcdPrefix:                   *etcdPrefix,
 	}
 	bundle, err := infra.OpenReal(ctx, cfg)
 	if err != nil {
@@ -135,10 +142,27 @@ func main() {
 		RouteCacheTTL:       *routeTTL,
 		LargeGroupThreshold: 200,
 		ActorShards:         16,
+		CommitShards:        64,
+		CommitQueueSize:     1024, // 提高单分片突发缓冲，避免高并发推送丢批
 		ChangeMergerBatch:   50,
 		ChangeMergerWait:    15 * time.Millisecond,
 	}, bundle.Convs, bundle.Routes, gwPool)
 	defer dispatcher.Stop()
+	if *dev {
+		go func() {
+			tick := time.NewTicker(10 * time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					direct, hotPush, installs, savedBytes, attempted, dropped := dispatcher.MetricsSnapshot()
+					log.Printf("[worker:%s] private_init_writes=%d direct=%d roomwire_hot=%d roomwire_installs=%d saved_bytes=%d dropped_push_batches=%d attempted_connections=%d dropped_connections=%d", *svcID, bundle.Convs.PrivateInitWrites(), direct, hotPush, installs, savedBytes, dispatcher.DroppedPushBatches(), attempted, dropped)
+				}
+			}
+		}()
+	}
 
 	// 构建消息核心服务，挂载下行分发钩子与会话在线/封禁校验器
 	msgSvc := msgcore.New(*nodeID, bundle.Idemp, bundle.Bus, bundle.Timeline, bundle.Convs)
@@ -147,6 +171,7 @@ func main() {
 
 	// 当角色包含 transfer 时，启动后台摘要补偿、撤回 Outbox 与 Kafka 持久化消费管道
 	if *role == "all" || *role == "transfer" {
+		log.Printf("[worker:%s] Kafka conversation concurrency=%d max batch=%d", *svcID, *kafkaConcurrency, *kafkaBatch)
 		dispatcher.StartProjectionRecovery(bundle.Timeline)
 		outboxDone := make(chan struct{})
 		go func() {

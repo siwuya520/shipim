@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,7 +23,9 @@ import (
 //  3. 严格字段归属隔离的用户会话状态表 `im_user_conversations`（权限字段与成员级 CAS 摘要投影互不覆写）；
 //  4. 万人大群纯读扩散稀疏 `@` 索引表 `im_conv_mentions`。
 type ConvStore struct {
-	db *sql.DB // 底层 MySQL 数据库连接池
+	db           *sql.DB // 底层 MySQL 数据库连接池
+	privateConvs privateConvCache
+	privateBatch *privateInitBatcher
 }
 
 // NewConvStore 连接 MySQL、配置连接池参数并自动初始化所需的 5 张 InnoDB 表结构。
@@ -31,24 +34,28 @@ func NewConvStore(ctx context.Context, dsn string) (*ConvStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(32)
-	db.SetMaxIdleConns(16)
+	db.SetMaxOpenConns(64)
+	db.SetMaxIdleConns(64)
 	db.SetConnMaxLifetime(10 * time.Minute)
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &ConvStore{db: db}
+	s := &ConvStore{db: db, privateConvs: newPrivateConvCache(65536, 5*time.Minute)}
 	if err := s.ensureSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	s.privateBatch = newPrivateInitBatcher(8, s.flushPrivateInitBatch)
 	return s, nil
 }
 
 // Close 关闭底层 MySQL 连接池。
-func (s *ConvStore) Close() error { return s.db.Close() }
+func (s *ConvStore) Close() error {
+	s.privateBatch.stop()
+	return s.db.Close()
+}
 
 // ensureSchema 幂等创建账号映射、群组元数据、群成员、用户会话状态及稀疏 `@` 提及 5 张核心表。
 func (s *ConvStore) ensureSchema(ctx context.Context) error {
@@ -158,16 +165,67 @@ func (s *ConvStore) ResolveOrCreateUser(ctx context.Context, appID, partner, pid
 func (s *ConvStore) EnsurePrivateConv(ctx context.Context, appID string, u1, u2 uint64) (string, error) {
 	normApp := domain.NormalizeAppID(appID)
 	convID := domain.PrivateConvID(u1, u2)
-	const q = `INSERT IGNORE INTO im_user_conversations
-		(app_id, user_id, conv_id, conv_type, member_status, membership_version)
-		VALUES (?, ?, ?, ?, 1, 1)`
-	// 对双方各插一行；INSERT IGNORE 让重复调用不覆盖已有的权限/游标字段。
-	for _, uid := range []uint64{u1, u2} {
-		if _, err := s.db.ExecContext(ctx, q, normApp, uid, convID, int(domain.ConvTypePrivate)); err != nil {
-			return "", err
+	if u1 > u2 {
+		u1, u2 = u2, u1
+	}
+	key := domain.ConvKey{AppID: normApp, ConvID: convID}
+	// 主键顺序固定，重复初始化不改权限、游标或摘要。数据库非重复键错误必须返回给调用方。
+	err := s.privateConvs.ensure(ctx, key, func() error {
+		if s.privateBatch != nil {
+			return s.privateBatch.submit(ctx, normApp, convID, u1, u2)
 		}
+		const q = `INSERT INTO im_user_conversations
+		(app_id, user_id, conv_id, conv_type, member_status, membership_version)
+		VALUES (?, ?, ?, ?, 1, 1), (?, ?, ?, ?, 1, 1)
+		ON DUPLICATE KEY UPDATE user_id=user_id`
+		_, err := s.db.ExecContext(ctx, q, normApp, u1, convID, int(domain.ConvTypePrivate), normApp, u2, convID, int(domain.ConvTypePrivate))
+		return err
+	})
+	if err != nil {
+		return "", err
 	}
 	return convID, nil
+}
+
+// flushPrivateInitBatch 将一批冷启动私聊初始化合并为单条多行 INSERT，按主键排序后写入以避免 InnoDB 死锁。
+func (s *ConvStore) flushPrivateInitBatch(ctx context.Context, reqs []privateInitReq) error {
+	if len(reqs) == 0 {
+		return nil
+	}
+	type row struct {
+		appID  string
+		userID uint64
+		convID string
+	}
+	rows := make([]row, 0, len(reqs)*2)
+	for _, r := range reqs {
+		rows = append(rows, row{appID: r.appID, userID: r.u1, convID: r.convID})
+		if r.u2 != r.u1 {
+			rows = append(rows, row{appID: r.appID, userID: r.u2, convID: r.convID})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].appID != rows[j].appID {
+			return rows[i].appID < rows[j].appID
+		}
+		if rows[i].userID != rows[j].userID {
+			return rows[i].userID < rows[j].userID
+		}
+		return rows[i].convID < rows[j].convID
+	})
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO im_user_conversations (app_id, user_id, conv_id, conv_type, member_status, membership_version) VALUES ")
+	args := make([]any, 0, len(rows)*4)
+	for i, r := range rows {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString("(?, ?, ?, ?, 1, 1)")
+		args = append(args, r.appID, r.userID, r.convID, int(domain.ConvTypePrivate))
+	}
+	sb.WriteString(" ON DUPLICATE KEY UPDATE user_id=user_id")
+	_, err := s.db.ExecContext(ctx, sb.String(), args...)
+	return err
 }
 
 // CreateOrUpdateGroup 在单事务内创建或更新群元数据与初始成员列表：
@@ -549,25 +607,94 @@ func (s *ConvStore) GetUserConvState(ctx context.Context, appID string, userID u
 	return st, true, nil
 }
 
+// GetPrivateConvStates 一次 SQL 同时读取单聊双方的会话状态，减少摘要投影的数据库往返。
+func (s *ConvStore) GetPrivateConvStates(ctx context.Context, appID string, u1, u2 uint64, convID string) (map[uint64]domain.UserConvState, error) {
+	normApp := domain.NormalizeAppID(appID)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT app_id, user_id, conv_id, conv_type, member_status, membership_version,
+		        min_seq, max_seq, has_read_seq, summary_seq,
+		        pinned, muted, unread_at_count, last_msg_seq, last_msg_brief, last_msg_time_ms
+		 FROM im_user_conversations WHERE app_id = ? AND conv_id = ? AND user_id IN (?, ?)`,
+		normApp, convID, u1, u2,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[uint64]domain.UserConvState, 2)
+	for rows.Next() {
+		var st domain.UserConvState
+		var ctype, pinned, muted int
+		var mStatus uint8
+		if err := rows.Scan(
+			&st.AppID, &st.UserID, &st.ConvID, &ctype, &mStatus, &st.MembershipVersion,
+			&st.MinSeq, &st.MaxSeq, &st.HasReadSeq, &st.SummarySeq,
+			&pinned, &muted, &st.UnreadAtCount, &st.LastMsgSeq, &st.LastMsgBrief, &st.LastMsgTimeMs,
+		); err != nil {
+			return nil, err
+		}
+		st.ConvType = domain.ConvType(ctype)
+		st.MemberStatus = domain.MemberStatus(mStatus)
+		st.Pinned = pinned != 0
+		st.Muted = muted != 0
+		out[st.UserID] = st
+	}
+	return out, rows.Err()
+}
+
+// ApplyPrivateSummaryPair 用单条 SQL 同时为单聊双方执行成员级 CAS 摘要更新，将 MySQL 写往返减半。
+func (s *ConvStore) ApplyPrivateSummaryPair(ctx context.Context, m1, m2 domain.ConvSummaryMutation) (int64, error) {
+	normApp := domain.NormalizeAppID(m1.AppID)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE im_user_conversations
+		 SET summary_seq = CASE user_id WHEN ? THEN ? ELSE ? END,
+		     last_msg_brief = CASE user_id
+		       WHEN ? THEN IF(? >= last_msg_seq AND ? > 0, ?, last_msg_brief)
+		       ELSE        IF(? >= last_msg_seq AND ? > 0, ?, last_msg_brief)
+		     END,
+		     last_msg_time_ms = CASE user_id
+		       WHEN ? THEN IF(? >= last_msg_seq AND ? > 0, ?, last_msg_time_ms)
+		       ELSE        IF(? >= last_msg_seq AND ? > 0, ?, last_msg_time_ms)
+		     END,
+		     last_msg_seq = CASE user_id
+		       WHEN ? THEN IF(? >= last_msg_seq AND ? > 0, ?, last_msg_seq)
+		       ELSE        IF(? >= last_msg_seq AND ? > 0, ?, last_msg_seq)
+		     END,
+		     unread_at_count = unread_at_count + CASE user_id WHEN ? THEN ? ELSE ? END,
+		     has_read_seq = GREATEST(has_read_seq, CASE user_id WHEN ? THEN ? ELSE ? END)
+		 WHERE app_id = ? AND conv_id = ? AND (
+		   (user_id = ? AND summary_seq = ? AND ? > summary_seq AND (? = 0 OR membership_version = ?) AND ? >= min_seq
+		    AND ((member_status = 1 AND max_seq = 0) OR (max_seq > 0 AND ? <= max_seq) OR (member_status = 2 AND max_seq = 0 AND ? <= 0)))
+		   OR
+		   (user_id = ? AND summary_seq = ? AND ? > summary_seq AND (? = 0 OR membership_version = ?) AND ? >= min_seq
+		    AND ((member_status = 1 AND max_seq = 0) OR (max_seq > 0 AND ? <= max_seq) OR (member_status = 2 AND max_seq = 0 AND ? <= 0)))
+		 )`,
+		m1.UserID, m1.TargetSummarySeq, m2.TargetSummarySeq,
+		m1.UserID, m1.LastMsgSeq, m1.LastMsgSeq, m1.LastMsgBrief, m2.LastMsgSeq, m2.LastMsgSeq, m2.LastMsgBrief,
+		m1.UserID, m1.LastMsgSeq, m1.LastMsgSeq, m1.LastMsgTimeMs, m2.LastMsgSeq, m2.LastMsgSeq, m2.LastMsgTimeMs,
+		m1.UserID, m1.LastMsgSeq, m1.LastMsgSeq, m1.LastMsgSeq, m2.LastMsgSeq, m2.LastMsgSeq, m2.LastMsgSeq,
+		m1.UserID, m1.MentionDelta, m2.MentionDelta,
+		m1.UserID, m1.AdvanceSenderRead, m2.AdvanceSenderRead,
+		normApp, m1.ConvID,
+		m1.UserID, m1.FromSummarySeq, m1.TargetSummarySeq, m1.MembershipVersion, m1.MembershipVersion, m1.TargetSummarySeq, m1.TargetSummarySeq, m1.TargetSummarySeq,
+		m2.UserID, m2.FromSummarySeq, m2.TargetSummarySeq, m2.MembershipVersion, m2.MembershipVersion, m2.TargetSummarySeq, m2.TargetSummarySeq, m2.TargetSummarySeq,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ApplyConvSummary 执行成员级 CAS 条件摘要更新（绝不修改 min_seq / max_seq / member_status / membership_version）：
 //   - 通过 summary_seq == FromSummarySeq 且 TargetSummarySeq > summary_seq 保证同一成员的摘要严格单调、幂等不重复累加 unread_at_count；
 //   - 通过可选 membership_version 校验与 min_seq/max_seq/member_status 边界条件，彻底拦截退群后或重入群前的迟到摘要任务。
 func (s *ConvStore) ApplyConvSummary(ctx context.Context, mut domain.ConvSummaryMutation) (bool, error) {
 	normApp := domain.NormalizeAppID(mut.AppID)
-	// 单聊允许在首次推送摘要时懒初始化用户会话行；群聊则必须由入群流程预先建立
-	if mut.ConvType == domain.ConvTypePrivate {
-		_, _ = s.db.ExecContext(ctx,
-			`INSERT IGNORE INTO im_user_conversations
-			 (app_id, user_id, conv_id, conv_type, member_status, membership_version)
-			 VALUES (?, ?, ?, ?, 1, 1)`,
-			normApp, mut.UserID, mut.ConvID, int(domain.ConvTypePrivate),
-		)
-	}
 	// WHERE 即成员级 CAS：以 summary_seq == FromSummarySeq 准入且目标值严格递增，保证幂等不双计；
 	// 再叠加 membership_version 与 min/max_seq/member_status 边界，拦截退群/重入群前的迟到投影。
 	// 注意 SET 子句中 last_msg_brief/time_ms 必须在 last_msg_seq 之前引用原 last_msg_seq 做比较，避免同语句顺序求值覆盖判断条件
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE im_user_conversations
+	const updateSQL = `UPDATE im_user_conversations
 		 SET summary_seq     = ?,
 		     last_msg_brief  = IF(? >= last_msg_seq AND ? > 0, ?, last_msg_brief),
 		     last_msg_time_ms= IF(? >= last_msg_seq AND ? > 0, ?, last_msg_time_ms),
@@ -583,26 +710,48 @@ func (s *ConvStore) ApplyConvSummary(ctx context.Context, mut domain.ConvSummary
 		     (member_status = 1 AND max_seq = 0)
 		     OR (max_seq > 0 AND ? <= max_seq)
 		     OR (member_status = 2 AND max_seq = 0 AND ? <= 0)
-		   )`,
-		mut.TargetSummarySeq,
-		mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgBrief,
-		mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgTimeMs,
-		mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgSeq,
-		mut.MentionDelta,
-		mut.AdvanceSenderRead,
-		normApp, mut.UserID, mut.ConvID,
-		mut.FromSummarySeq,
-		mut.TargetSummarySeq,
-		mut.MembershipVersion, mut.MembershipVersion,
-		mut.TargetSummarySeq,
-		mut.TargetSummarySeq,
-		mut.TargetSummarySeq,
-	)
-	if err != nil {
-		return false, err
+		   )`
+	execUpdate := func() (bool, error) {
+		res, err := s.db.ExecContext(ctx, updateSQL,
+			mut.TargetSummarySeq,
+			mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgBrief,
+			mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgTimeMs,
+			mut.LastMsgSeq, mut.LastMsgSeq, mut.LastMsgSeq,
+			mut.MentionDelta,
+			mut.AdvanceSenderRead,
+			normApp, mut.UserID, mut.ConvID,
+			mut.FromSummarySeq,
+			mut.TargetSummarySeq,
+			mut.MembershipVersion, mut.MembershipVersion,
+			mut.TargetSummarySeq,
+			mut.TargetSummarySeq,
+			mut.TargetSummarySeq,
+		)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	applied, err := execUpdate()
+	if err != nil || applied {
+		return applied, err
+	}
+	// 单聊允许在首次推送摘要时懒初始化用户会话行；仅当首轮 UPDATE 未命中时兜底补行再试，避免常规热路径多一次写入。
+	if mut.ConvType == domain.ConvTypePrivate && mut.FromSummarySeq == 0 {
+		res, insErr := s.db.ExecContext(ctx,
+			`INSERT IGNORE INTO im_user_conversations
+			 (app_id, user_id, conv_id, conv_type, member_status, membership_version)
+			 VALUES (?, ?, ?, ?, 1, 1)`,
+			normApp, mut.UserID, mut.ConvID, int(domain.ConvTypePrivate),
+		)
+		if insErr == nil {
+			if inserted, _ := res.RowsAffected(); inserted > 0 {
+				return execUpdate()
+			}
+		}
+	}
+	return false, nil
 }
 
 // ListUserConvsPage 按 conv_id 字典序游标分页查询指定用户的会话状态列表。
