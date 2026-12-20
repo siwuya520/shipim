@@ -21,6 +21,7 @@ import (
 const (
 	defaultPendingIdempTTL = 10 * time.Second                              // 幂等占位（在途态）默认 TTL，防止请求卡死永久阻塞重试
 	defaultIdempTTL        = 10 * time.Minute                              // 幂等已受理回执默认 TTL
+	uplinkStoreTimeout     = 50 * time.Millisecond                         // 回执缓存、回查和失败释放的单次短预算
 	defaultSyncLimit       = 50                                            // 单页增量同步默认拉取条数
 	maxSyncLimit           = 100                                           // 单页增量同步最大拉取条数上限
 	defaultSyncConvsLimit  = 200                                           // 会话水位批量对账默认分页大小
@@ -191,22 +192,16 @@ func (s *Service) HandleUplink(ctx context.Context, sess domain.Session, req dom
 		cp := *res.Existing
 		cp.Deduplicated = true
 		if cp.Seq == 0 {
-			// 若 Redis 中仍停留于 accepted（未带 Seq），说明消息可能已在 Timeline 落库；
-			// 重试时顺带查询 Timeline 的规范绑定，补齐已提交的 Seq 与 ServerMsgID。
-			key := domain.ScopedConvID(appID, req.ConvID)
-			dedup := domain.MessageDedupKey(domain.Message{SenderID: sess.UserID, ClientMsgID: req.ClientMsgID})
-			bindings, err := s.timeline.LookupMsgBindings(ctx, key, []string{dedup})
-			if binding, ok := bindings[dedup]; err == nil && ok && binding.Written {
-				cp.Message = "committed"
-				cp.Seq = binding.Seq
-				cp.ServerMsgID = binding.ServerMsgID
-			}
+			cp = s.resolveCommittedUplink(ctx, appID, sess.UserID, req, cp)
 		}
 		return cp
 	}
 	if res.InFlight {
-		// 同客户端消息正在另一协程受理中，返回 409 提示稍后重试并透出已锁定的 ServerMsgID
-		return domain.UplinkAck{Code: 409, Message: "request_in_flight", ClientMsgID: req.ClientMsgID, ServerMsgID: res.ServerMsgID}
+		// 旧 Worker 可能已发布消息，直到落库也未保存受理回执。先查持久化结果再决定是否等待。
+		return s.resolveCommittedUplink(ctx, appID, sess.UserID, req, domain.UplinkAck{
+			Code: 409, Message: "request_in_flight", ClientMsgID: req.ClientMsgID,
+			ServerMsgID: res.ServerMsgID, RetryAfterMs: res.RetryAfterMs,
+		})
 	}
 
 	// 步骤 4：敏感词过滤并组装待投递的领域消息（采用 Reserve 确认的粘性 ServerMsgID）
@@ -246,12 +241,19 @@ func (s *Service) HandleUplink(ctx context.Context, sess domain.Session, req dom
 
 	// 步骤 5：以租户隔离后的 scopedConv 为分区键发布到事件总线，确保同会话消息进入同一分区保序
 	scopedConv := domain.ScopedConvID(appID, req.ConvID)
-	if err := s.bus.Publish(ctx, scopedConv, msg); err != nil {
+	if err := ctx.Err(); err != nil {
 		s.releaseIdempSafe(appID, sess.UserID, req.ConvID, req.ClientMsgID, attemptToken)
+		return domain.UplinkAck{Code: 503, Message: "uplink deadline exceeded before kafka publish", ClientMsgID: req.ClientMsgID, ServerMsgID: msg.ServerMsgID}
+	}
+	if err := s.bus.Publish(ctx, scopedConv, msg); err != nil {
+		// 超时或取消时发布结果可能未知，保留占位让后续请求查询已提交结果。
+		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			s.releaseIdempSafe(appID, sess.UserID, req.ConvID, req.ClientMsgID, attemptToken)
+		}
 		return domain.UplinkAck{Code: 503, Message: "broker unavailable: " + err.Error(), ClientMsgID: req.ClientMsgID, ServerMsgID: msg.ServerMsgID}
 	}
 
-	// 步骤 6：投递成功后写入 L2 已受理回执（使用独立超时上下文，避免客户端取消导致幂等态缺失）
+	// 步骤 6：投递成功后尽力写入已受理回执，缓存等待受当前 RPC 剩余预算约束。
 	ack := domain.UplinkAck{
 		Code:         0,
 		Message:      "accepted",
@@ -259,15 +261,32 @@ func (s *Service) HandleUplink(ctx context.Context, sess domain.Session, req dom
 		ServerMsgID:  msg.ServerMsgID,
 		ServerTimeMs: nowMs,
 	}
-	saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	saveCtx, cancel := context.WithTimeout(ctx, uplinkStoreTimeout)
 	_ = s.idemp.SaveAccepted(saveCtx, appID, sess.UserID, req.ConvID, req.ClientMsgID, ack, defaultIdempTTL)
 	cancel()
 	return ack
 }
 
+func (s *Service) resolveCommittedUplink(ctx context.Context, appID string, senderID uint64, req domain.UplinkMsg, ack domain.UplinkAck) domain.UplinkAck {
+	lookupCtx, cancel := context.WithTimeout(ctx, uplinkStoreTimeout)
+	defer cancel()
+	key := domain.ScopedConvID(appID, req.ConvID)
+	dedup := domain.MessageDedupKey(domain.Message{SenderID: senderID, ClientMsgID: req.ClientMsgID})
+	bindings, err := s.timeline.LookupMsgBindings(lookupCtx, key, []string{dedup})
+	if binding, ok := bindings[dedup]; err == nil && ok && binding.Written && binding.Seq > 0 {
+		ack.Code = 0
+		ack.Message = "committed"
+		ack.Seq = binding.Seq
+		ack.ServerMsgID = binding.ServerMsgID
+		ack.Deduplicated = true
+		ack.RetryAfterMs = 0
+	}
+	return ack
+}
+
 // releaseIdempSafe 使用独立超时上下文安全释放幂等在途占位（保留粘性 ServerMsgID 映射），防止上行中途失败阻塞后续重试。
 func (s *Service) releaseIdempSafe(appID string, senderID uint64, convID, clientMsgID, token string) {
-	relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	relCtx, cancel := context.WithTimeout(context.Background(), uplinkStoreTimeout)
 	defer cancel()
 	_ = s.idemp.Release(relCtx, appID, senderID, convID, clientMsgID, token, defaultIdempTTL)
 }

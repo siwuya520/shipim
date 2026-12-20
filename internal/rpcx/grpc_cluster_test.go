@@ -23,7 +23,52 @@ import (
 	"github.com/shipim/shipim/internal/state"
 	"github.com/shipim/shipim/internal/transfer"
 	"github.com/shipim/shipim/pkg/protocol"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/status"
 )
+
+func TestUplinkTimeoutLeavesTimeForBackupWorker(t *testing.T) {
+	startWorker := func(interceptor grpc.UnaryServerInterceptor) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := rpcx.NewGRPCServer(grpc.UnaryInterceptor(interceptor))
+		rpcx.RegisterWorkerServer(server, nil, nil)
+		t.Cleanup(server.Stop)
+		go func() { _ = server.Serve(ln) }()
+		return ln.Addr().String()
+	}
+	firstCalled := make(chan struct{}, 1)
+	first := startWorker(func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		firstCalled <- struct{}{}
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	})
+	backup := startWorker(func(_ context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		return &domain.UplinkAck{Message: "accepted by backup", ClientMsgID: req.(*rpcx.UplinkRPCReq).Req.ClientMsgID}, nil
+	})
+	router, err := rpcx.NewWorkerRouterClient("first=" + first + ",backup=" + backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ack := router.HandleUplink(ctx, domain.Session{WorkerSvcID: "first"}, domain.UplinkMsg{
+		ClientMsgID: "m1", ConvID: "p:1:2",
+	})
+	if ack.Code != 0 || ack.Message != "accepted by backup" || ack.ClientMsgID != "m1" {
+		t.Fatalf("expected backup to accept the same message within the total budget, got %+v", ack)
+	}
+	select {
+	case <-firstCalled:
+	default:
+		t.Fatal("the preferred Worker was not attempted")
+	}
+}
 
 // TestGRPC_FourIndependentServices_FullE2E 验证 4 个完全解耦的服务之间 100% 走真实 HTTP/2 gRPC 通信：
 //   - Gateway-1 / Gateway-2 -> (gRPC StateService) -> State

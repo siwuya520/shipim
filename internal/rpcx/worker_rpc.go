@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/shipim/shipim/internal/conv"
 	"github.com/shipim/shipim/internal/domain"
@@ -18,6 +19,11 @@ import (
 )
 
 const workerServiceName = "shipim.WorkerService" // Worker 消息核心 gRPC 服务全限定名
+
+const (
+	uplinkAttemptTimeout = 800 * time.Millisecond
+	maxUplinkAttempts    = 2
+)
 
 // UplinkRPCReq 承载网关透传的客户端上行消息请求（会话快照 + 原始上行载荷）。
 type UplinkRPCReq struct {
@@ -443,13 +449,19 @@ func (r *WorkerRouterClient) HandleUplink(ctx context.Context, sess domain.Sessi
 		return domain.UplinkAck{Code: 503, Message: "no worker instance available", ClientMsgID: req.ClientMsgID}
 	}
 	// 写操作仅在携带稳定 ClientMsgID 幂等键时才允许跨实例故障切换重试，防止无幂等键重复入库
-	maxTry := len(cands)
+	maxTry := min(maxUplinkAttempts, len(cands))
 	if strings.TrimSpace(req.ClientMsgID) == "" { // 写操作缺少幂等键，禁止跨实例重试，只允许尝试首选实例一次
 		maxTry = 1
 	}
 	var lastErr error
 	for i := 0; i < maxTry; i++ {
-		ack, err := cands[i].invokeUplink(ctx, sess, req)
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, uplinkAttemptTimeout)
+		ack, err := cands[i].invokeUplink(attemptCtx, sess, req)
+		cancel()
 		if err == nil {
 			return ack
 		}

@@ -25,6 +25,7 @@ type flakyEventBus struct {
 	failTimes atomic.Int32
 	attempts  atomic.Int32
 	blockCh   chan struct{}
+	failErr   error
 }
 
 func (b *flakyEventBus) Publish(ctx context.Context, partitionKey string, msg domain.Message) error {
@@ -38,6 +39,9 @@ func (b *flakyEventBus) Publish(ctx context.Context, partitionKey string, msg do
 			break
 		}
 		if b.failTimes.CompareAndSwap(rem, rem-1) {
+			if b.failErr != nil {
+				return b.failErr
+			}
 			return errors.New("kafka broker leader not available")
 		}
 	}
@@ -137,13 +141,94 @@ func TestInFlightDuplicateReturns409NotFakeSuccess(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	dupAck := svc.HandleUplink(ctx, sess, req)
-	if dupAck.Code != 409 {
-		t.Fatalf("expected 409 for concurrent in-flight duplicate, got %+v", dupAck)
+	if dupAck.Code != 409 || dupAck.RetryAfterMs <= 0 || dupAck.RetryAfterMs > 10_000 {
+		t.Fatalf("expected 409 with the reservation time remaining, got %+v", dupAck)
 	}
 	close(blockCh)
 	firstAck := <-done
 	if firstAck.Code != 0 {
 		t.Fatalf("expected first request to complete with Code=0, got %+v", firstAck)
+	}
+}
+
+func TestInFlightRetryFindsCommittedMessageWithoutRepublishing(t *testing.T) {
+	ctx := context.Background()
+	idemp := memory.NewIdempotencyStore()
+	timeline := memory.NewBucketTimelineStore()
+	memBus := memory.NewPartitionedEventBus(2, 10, 5*time.Millisecond)
+	defer memBus.Stop()
+	bus := &flakyEventBus{inner: memBus}
+	svc := msgcore.New(1, idemp, bus, timeline, memory.NewConvStore())
+	sess := domain.Session{AppID: "gourmet", UserID: 101, DeviceID: "ios", ConnID: 1}
+	req := domain.UplinkMsg{ClientMsgID: "m1", ConvID: "p:101:102", ConvType: domain.ConvTypePrivate}
+
+	if _, err := idemp.Reserve(ctx, sess.AppID, sess.UserID, req.ConvID, req.ClientMsgID, "old-worker", 42, 10*time.Second, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	// 原 Worker 没写入 Redis 回执，Transfer 已持久化同一条 Kafka 消息。
+	if _, err := timeline.CommitBatchTx(ctx, domain.CommitBatchReq{
+		AppID: sess.AppID, ConvID: req.ConvID,
+		Msgs: []domain.Message{{SenderID: sess.UserID, ClientMsgID: req.ClientMsgID, ServerMsgID: 42}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack := svc.HandleUplink(ctx, sess, req)
+	if ack.Code != 0 || ack.Message != "committed" || ack.Seq != 1 ||
+		ack.ServerMsgID != 42 || !ack.Deduplicated || ack.RetryAfterMs != 0 {
+		t.Fatalf("expected the committed result despite the in-flight reservation, got %+v", ack)
+	}
+	if got := bus.attempts.Load(); got != 0 {
+		t.Fatalf("retry published %d Kafka messages", got)
+	}
+}
+
+func TestPublishTimeoutKeepsReservation(t *testing.T) {
+	ctx := context.Background()
+	memBus := memory.NewPartitionedEventBus(2, 10, 5*time.Millisecond)
+	defer memBus.Stop()
+	bus := &flakyEventBus{inner: memBus, failErr: context.DeadlineExceeded}
+	bus.failTimes.Store(1)
+	svc := msgcore.New(1, memory.NewIdempotencyStore(), bus, memory.NewBucketTimelineStore(), memory.NewConvStore())
+	sess := domain.Session{AppID: "gourmet", UserID: 101, DeviceID: "ios", ConnID: 1}
+	req := domain.UplinkMsg{ClientMsgID: "m1", ConvID: "p:101:102", ConvType: domain.ConvTypePrivate}
+
+	first := svc.HandleUplink(ctx, sess, req)
+	retry := svc.HandleUplink(ctx, sess, req)
+	if first.Code != 503 || retry.Code != 409 || retry.RetryAfterMs <= 0 ||
+		retry.ServerMsgID != first.ServerMsgID || bus.attempts.Load() != 1 {
+		t.Fatalf("expected one publish attempt and a retained reservation, got first=%+v retry=%+v", first, retry)
+	}
+}
+
+type delayedReceiptStore struct {
+	*memory.IdempotencyStore
+	budget time.Duration
+}
+
+func (s *delayedReceiptStore) SaveAccepted(ctx context.Context, _ string, _ uint64, _, _ string, _ domain.UplinkAck, _ time.Duration) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("missing receipt cache deadline")
+	}
+	s.budget = time.Until(deadline)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestSlowReceiptCacheKeepsAcceptedWithinWorkerDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	memBus := memory.NewPartitionedEventBus(2, 10, 5*time.Millisecond)
+	defer memBus.Stop()
+	idemp := &delayedReceiptStore{IdempotencyStore: memory.NewIdempotencyStore()}
+	svc := msgcore.New(1, idemp, memBus, memory.NewBucketTimelineStore(), memory.NewConvStore())
+	sess := domain.Session{AppID: "gourmet", UserID: 101, DeviceID: "ios", ConnID: 1}
+	ack := svc.HandleUplink(ctx, sess, domain.UplinkMsg{
+		ClientMsgID: "m1", ConvID: "p:101:102", ConvType: domain.ConvTypePrivate,
+	})
+	if ack.Code != 0 || ack.Message != "accepted" || idemp.budget <= 0 ||
+		idemp.budget > 50*time.Millisecond || ctx.Err() != nil {
+		t.Fatalf("expected accepted with time left in the worker deadline, got ack=%+v cache budget=%s context=%v", ack, idemp.budget, ctx.Err())
 	}
 }
 

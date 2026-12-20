@@ -212,13 +212,14 @@ type UplinkMsg struct {
 
 // UplinkAck 是服务端对客户端上行消息的确认回执（CmdUplinkAck）。
 type UplinkAck struct {
-	Code         int32  `json:"code"`           // 状态码：0=已受理/已落库，403=无权限/禁言，409=并发处理中，413=超帧，503=Kafka 暂不可用
-	Message      string `json:"message"`        // 结果说明（如 "accepted" / "committed" / 错误原因）
-	ClientMsgID  string `json:"client_msg_id"`  // 回传原客户端幂等 ID
-	ServerMsgID  int64  `json:"server_msg_id"`  // 服务端 Snowflake 分配的全局唯一消息 ID
-	Seq          int64  `json:"seq"`            // 会话内连续递增序列号（异步受理阶段可能为 0，落库后重试可查到规范 Seq）
-	ServerTimeMs int64  `json:"server_time_ms"` // 服务端受理时间戳（毫秒）
-	Deduplicated bool   `json:"deduplicated"`   // 是否命中服务端幂等去重返回已有结果
+	Code         int32  `json:"code"`                     // 状态码：0=已受理/已落库，403=无权限/禁言，409=并发处理中，413=超帧，503=Kafka 暂不可用
+	Message      string `json:"message"`                  // 结果说明（如 "accepted" / "committed" / 错误原因）
+	ClientMsgID  string `json:"client_msg_id"`            // 回传原客户端幂等 ID
+	ServerMsgID  int64  `json:"server_msg_id"`            // 服务端 Snowflake 分配的全局唯一消息 ID
+	Seq          int64  `json:"seq"`                      // 会话内连续递增序列号（异步受理阶段可能为 0，落库后重试可查到规范 Seq）
+	ServerTimeMs int64  `json:"server_time_ms"`           // 服务端受理时间戳（毫秒）
+	Deduplicated bool   `json:"deduplicated"`             // 是否命中服务端幂等去重返回已有结果
+	RetryAfterMs int64  `json:"retry_after_ms,omitempty"` // 在途占位剩余毫秒数，仅用于提示同 ID 重试
 }
 
 // Message 是落库持久化与下行推送的完整标准消息实体。
@@ -405,9 +406,10 @@ type BindSessionResult struct {
 
 // IdempReserveResult 表示上行幂等抢占结果。
 type IdempReserveResult struct {
-	Existing    *UplinkAck // 若之前已完成受理/提交，直接返回缓存的权威 ACK
-	InFlight    bool       // 同一 client_msg_id 正在并发处理中（返回 409 request_in_flight）
-	ServerMsgID int64      // 本次抢占或复用到的服务端消息 ID
+	Existing     *UplinkAck // 若之前已完成受理/提交，直接返回缓存的权威 ACK
+	InFlight     bool       // 同一 client_msg_id 正在并发处理中（返回 409 request_in_flight）
+	ServerMsgID  int64      // 本次抢占或复用到的服务端消息 ID
+	RetryAfterMs int64      // 在途占位剩余毫秒数
 }
 
 // MsgBinding 记录一条逻辑消息在持久层的唯一绑定信息（im_msg_index）。

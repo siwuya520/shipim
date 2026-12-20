@@ -250,7 +250,7 @@ return 1
 //	ARGV[4] = lock_until_ms_str（处理中占位锁的过期毫秒时间戳）
 //	ARGV[5] = record_ttl_ms_str（整条幂等记录的 Redis PX 过期毫秒数）
 //
-// 返回：{stateCode, boundServerMsgID, existingAckJSON}
+// 返回：{stateCode, boundServerMsgID, existingAckJSON 或在途剩余毫秒数}
 //   - stateCode == 1：占位成功，调用方获得执行权并应使用 boundServerMsgID
 //   - stateCode == 2：已有并发请求仍在锁有效期内处理中（InFlight）
 //   - stateCode == 3：已完成受理或提交，existingAckJSON 为持久化的 UplinkAck JSON
@@ -277,7 +277,7 @@ if string.sub(cur, 1, 14) == "__reserving__|" then
         local origID = string.sub(rest, p1 + 1, p2 - 1)
         local expMs = tonumber(string.sub(rest, p2 + 1)) or 0
         if nowMs < expMs then
-            return {2, origID, ""}
+            return {2, origID, expMs - nowMs}
         end
         local val = "__reserving__|" .. ARGV[1] .. "|" .. origID .. "|" .. tostring(lockUntilMs)
         redis.call("SET", KEYS[1], val, "PX", ttlMs)
@@ -913,7 +913,8 @@ func (s *IdempotencyStore) Reserve(ctx context.Context, appID string, senderID u
 	case 1: // 占位成功，调用方获得执行权
 		return domain.IdempReserveResult{ServerMsgID: boundMsgID}, nil
 	case 2: // 并发请求仍在占位锁有效期内处理中
-		return domain.IdempReserveResult{InFlight: true, ServerMsgID: boundMsgID}, nil
+		remainingMs, _ := vals[2].(int64)
+		return domain.IdempReserveResult{InFlight: true, ServerMsgID: boundMsgID, RetryAfterMs: remainingMs}, nil
 	case 3: // 已存在持久化回执（accepted 或 committed）
 		rawStr, _ := vals[2].(string)
 		var ack domain.UplinkAck

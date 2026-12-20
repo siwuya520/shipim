@@ -85,6 +85,7 @@ message UplinkAck {
   int64 seq = 5;            // populated when committed or deduplicated
   int64 server_time_ms = 6;
   bool deduplicated = 7;
+  int64 retry_after_ms = 8; // remaining reservation time for request_in_flight
 }
 
 message MessageItem {
