@@ -578,7 +578,8 @@ func (s *IdempotencyStore) Reserve(_ context.Context, appID string, senderID uin
 			return domain.IdempReserveResult{Existing: &cp, ServerMsgID: cp.ServerMsgID}, nil
 		}
 		if ent.state == "reserving" && now.Before(ent.lockUntil) {
-			return domain.IdempReserveResult{InFlight: true, ServerMsgID: ent.serverMsgID}, nil
+			remainingMs := (ent.lockUntil.Sub(now) + time.Millisecond - 1).Milliseconds()
+			return domain.IdempReserveResult{InFlight: true, ServerMsgID: ent.serverMsgID, RetryAfterMs: remainingMs}, nil
 		}
 		ent.state = "reserving"
 		ent.token = token

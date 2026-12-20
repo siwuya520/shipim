@@ -32,6 +32,7 @@ const (
 	DefaultMaxRoomsPerConn         = 8                     // 单连接默认允许同时加入的最大本地房间数
 	DefaultMaxPendingFramesPerConn = 64                    // 单连接上行待处理帧队列的最大积压上限
 	DefaultMaxConcurrentBiz        = 512                   // 整个 Gateway 节点并发调用下游业务路由的信号量上限
+	DefaultUplinkBudget            = 2 * time.Second       // 聊天发送从入队到 Worker 返回的总预算
 	DefaultLeaseRenewInterval      = 10 * time.Second      // Gateway 批量向 State 续租本地会话的默认周期
 	DefaultLeaseRenewBatchSize     = 512                   // 单次批量续租 RPC 携带的最大会话条目数
 
@@ -118,14 +119,19 @@ type Conn struct {
 	sessMu  sync.RWMutex   // 保护 session 字段的读写锁
 	session domain.Session // 当前连接绑定的完整会话信息（含租户、设备、代数与租约截止时间）
 
-	procMu     sync.Mutex       // 保护上行有序处理队列与运行态标志的互斥锁
-	procQueue  []protocol.Frame // 单连接上行待处理协议帧 FIFO 队列（保证单连接内保序）
-	processing bool             // 标记当前是否已有 procLoop 协程正在消费 procQueue
+	procMu     sync.Mutex    // 保护上行有序处理队列与运行态标志的互斥锁
+	procQueue  []queuedFrame // 单连接上行待处理协议帧 FIFO 队列（保证单连接内保序）
+	processing bool          // 标记当前是否已有 procLoop 协程正在消费 procQueue
 
 	writeMu    sync.Mutex                // 保护下行写队列、字节计数与刷写态标志的互斥锁
 	writeQueue []protocol.ImmutableFrame // 单连接待发送的不可变协议帧队列
 	writeBytes int                       // 当前 writeQueue 累计待发送字节数（用于慢客户端背压）
 	flushing   bool                      // 标记当前是否已有 flushLoop 协程正在排空 writeQueue
+}
+
+type queuedFrame struct {
+	frame    protocol.Frame
+	deadline time.Time
 }
 
 // newConn 初始化一条新的 Gateway 连接运行时对象：未鉴权阶段强制套用小帧上限并接入全局读缓冲配额。
@@ -667,6 +673,10 @@ func (g *Gateway) dispatchFrame(c *Conn, f protocol.Frame) {
 // enqueueProcFrame 把业务帧压入单连接 FIFO 队列，借 processing 标志实现单飞：已有循环在跑则不重复拉起。
 // 由 dispatchFrame 调用；待处理帧超 MaxPendingFramesPerConn 时判定连接失控并关闭。
 func (g *Gateway) enqueueProcFrame(c *Conn, f protocol.Frame) {
+	pending := queuedFrame{frame: f}
+	if f.Cmd == protocol.CmdUplinkMsg {
+		pending.deadline = time.Now().Add(DefaultUplinkBudget)
+	}
 	if c.closed.Load() { // 锁外快判：已关连接不再受理新上行帧
 		return
 	}
@@ -680,8 +690,8 @@ func (g *Gateway) enqueueProcFrame(c *Conn, f protocol.Frame) {
 		c.Close()
 		return
 	}
-	c.procQueue = append(c.procQueue, f) // 压入单连接上行 FIFO 队列尾部
-	needStart := !c.processing           // 仅当当前没有消费协程在跑时才拉起一个（单飞保序）
+	c.procQueue = append(c.procQueue, pending) // 压入单连接上行 FIFO 队列尾部
+	needStart := !c.processing                 // 仅当当前没有消费协程在跑时才拉起一个（单飞保序）
 	if needStart {
 		c.processing = true
 	}
@@ -702,27 +712,54 @@ func (g *Gateway) runConnProcLoop(c *Conn) {
 			c.procMu.Unlock()
 			return
 		}
-		f := c.procQueue[0]               // 取出队头待处理帧
-		c.procQueue[0] = protocol.Frame{} // 置空槽位释放 Payload 字节切片引用，防内存滞留
-		c.procQueue = c.procQueue[1:]     // 推进队头指针
-		if len(c.procQueue) == 0 {        // 队列已空时释放底层数组
+		pending := c.procQueue[0]      // 取出队头待处理帧
+		c.procQueue[0] = queuedFrame{} // 置空槽位释放 Payload 字节切片引用
+		c.procQueue = c.procQueue[1:]  // 推进队头指针
+		if len(c.procQueue) == 0 {     // 队列已空时释放底层数组
 			c.procQueue = nil
 		}
 		c.procMu.Unlock() // 释放队列锁，锁外等待信号量与执行 RPC
 
-		select {
-		case g.bizSem <- struct{}{}: // 申请节点级并发业务信号量（上限 512）
-			g.processOrderedFrame(c, f) // 同步按序执行本帧业务逻辑（确保单连接上行严格有序）
-			<-g.bizSem                  // 归还并发信号量
-		case <-g.ctx.Done(): // 网关停机时立即退出
+		if !g.processQueuedFrame(c, pending) {
 			return
 		}
 	}
 }
 
+// processQueuedFrame 让排队、等待并发许可和 Worker 调用共用同一个发送截止时间。
+func (g *Gateway) processQueuedFrame(c *Conn, pending queuedFrame) bool {
+	ctx := g.ctx
+	if !pending.deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, pending.deadline)
+		defer cancel()
+	}
+
+	select {
+	case g.bizSem <- struct{}{}:
+		// 如果许可和截止时间同时就绪，select 仍可能选中许可。
+		if ctx.Err() == nil {
+			g.processOrderedFrame(ctx, c, pending.frame)
+			<-g.bizSem
+			return true
+		}
+		<-g.bizSem
+	case <-ctx.Done():
+	}
+	if g.ctx.Err() != nil {
+		return false
+	}
+	var req domain.UplinkMsg
+	_ = json.Unmarshal(pending.frame.Payload, &req)
+	g.correlatedReply(c, pending.frame.Payload)(protocol.CmdUplinkAck, domain.UplinkAck{
+		Code: 503, Message: "uplink deadline exceeded before worker dispatch", ClientMsgID: req.ClientMsgID,
+	}, nil)
+	return true
+}
+
 // processOrderedFrame 按序处理一帧：登录/重连/房间帧在本地处理，其余业务帧先过 ActiveSession 校验。
-// 由 runConnProcLoop 在信号量内调用；租约过期或未认证直接回 401 并关闭连接。
-func (g *Gateway) processOrderedFrame(c *Conn, f protocol.Frame) {
+// 由 processQueuedFrame 在信号量内调用；租约过期或未认证直接回 401 并关闭连接。
+func (g *Gateway) processOrderedFrame(ctx context.Context, c *Conn, f protocol.Frame) {
 	if c.closed.Load() { // 连接已关直接跳过
 		return
 	}
@@ -745,7 +782,7 @@ func (g *Gateway) processOrderedFrame(c *Conn, f protocol.Frame) {
 			c.Close()
 			return
 		}
-		g.handleBizFrame(c, sess, f) // 携带权威会话快照直连下游 Worker 处理
+		g.handleBizFrame(ctx, c, sess, f) // 携带权威会话快照直连下游 Worker 处理
 	}
 }
 
@@ -805,7 +842,7 @@ func (g *Gateway) handleReconnectFrame(c *Conn, payload []byte) {
 
 // handleBizFrame 把已认证的业务帧解包后转交 BizRouter，并把 ack 回写客户端。
 // 由 processOrderedFrame 调用；业务层判定会话失效或用户被封时立即带踢人通知关闭连接。
-func (g *Gateway) handleBizFrame(c *Conn, sess domain.Session, f protocol.Frame) {
+func (g *Gateway) handleBizFrame(ctx context.Context, c *Conn, sess domain.Session, f protocol.Frame) {
 	reply := g.correlatedReply(c, f.Payload) // 提取请求中的 requestID 用于回包配对
 	biz := g.getBizRouter()                  // 获取下游 Worker 业务路由接口快照
 	if biz == nil {
@@ -828,7 +865,7 @@ func (g *Gateway) handleBizFrame(c *Conn, sess domain.Session, f protocol.Frame)
 				return
 			}
 		}
-		ack := biz.HandleUplink(g.ctx, sess, req) // 直连 Worker 受理消息（幂等占位 + 写 Kafka）
+		ack := biz.HandleUplink(ctx, sess, req) // 直连 Worker 受理消息（幂等占位 + 写 Kafka）
 		reply(protocol.CmdUplinkAck, ack, domain.UplinkAck{
 			Code: 500, Message: "ack frame encode failed", ClientMsgID: req.ClientMsgID,
 		})
