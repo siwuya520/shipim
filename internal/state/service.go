@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shipim/shipim/internal/disconnect"
 	"github.com/shipim/shipim/internal/domain"
 	"github.com/shipim/shipim/internal/gateway"
 	"github.com/shipim/shipim/pkg/protocol"
@@ -56,6 +57,8 @@ type sessionKey struct {
 //     即便 State A 刚写完 Redis 尚未踢掉旧连接即宕机，切换至 State B 重试时仍能从 PendingKick 精准幂等补踢旧连接！
 //  3. 所有续约与延迟解绑均严格核对 (AppID, UserID, DeviceID, GatewayID, ConnID, Generation)，杜绝延迟解绑误删新连接。
 type Service struct {
+	cleanup *disconnect.Queue
+
 	cfg        Config                    // 控制面超时、租约及时间轮配置
 	auth       domain.TokenAuthenticator // 访问令牌鉴权器（优先提取签名内权威 AppID）
 	routes     domain.RouteStore         // 共享多端路由与设备代数存储（Redis/内存）
@@ -87,7 +90,7 @@ func New(cfg Config, auth domain.TokenAuthenticator, routes domain.RouteStore, b
 	}
 	w := timingwheel.New(cfg.WheelTickInterval, cfg.WheelSlots)
 	w.Start()
-	return &Service{
+	s := &Service{
 		cfg:      cfg,
 		auth:     auth,
 		routes:   routes,
@@ -96,11 +99,14 @@ func New(cfg Config, auth domain.TokenAuthenticator, routes domain.RouteStore, b
 		sessions: make(map[sessionKey]*Session),
 		gateways: make(map[string]domain.GatewayPusher),
 	}
+	s.cleanup = disconnect.New("state route cleanup", 2, s.unbindExpired)
+	return s
 }
 
 // Stop 停止内部时间轮后台协程，释放定时器资源。
 func (s *Service) Stop() {
 	s.wheel.Stop()
+	s.cleanup.Stop()
 }
 
 // SetGatewayResolver 注入按网关 ID/RPCAddr 动态发现与拨号解析器（支撑多 State 实例任意节点回调踢线）。
@@ -323,7 +329,8 @@ func (s *Service) HandleVerifyWithAddr(ctx context.Context, gwID, gwRPCAddr stri
 		WorkerSvcID:  req.WorkerSvcID,
 	}
 	s.mu.Lock()
-	s.sessions[sessionKey{gwID: gwID, connID: connID}] = &sess
+	cached := sess
+	s.sessions[sessionKey{gwID: gwID, connID: connID}] = &cached
 	s.mu.Unlock()
 
 	return domain.VerifyAck{
@@ -414,7 +421,8 @@ func (s *Service) HandleReconnectWithAddr(ctx context.Context, gwID, gwRPCAddr s
 		WorkerSvcID:  req.WorkerSvcID,
 	}
 	s.mu.Lock()
-	s.sessions[sessionKey{gwID: gwID, connID: newConnID}] = &sess
+	cached := sess
+	s.sessions[sessionKey{gwID: gwID, connID: newConnID}] = &cached
 	s.mu.Unlock()
 
 	// 6. 标记本次重连是否命中宽限租约复用（供客户端与单测观测）
@@ -530,63 +538,6 @@ func (s *Service) OnDisconnectSession(ctx context.Context, gw *gateway.Gateway, 
 // HandleDisconnect 按 (gwID, connID) 触发断连宽限流程（依赖本机已有会话缓存）。
 func (s *Service) HandleDisconnect(ctx context.Context, gwID string, connID uint64) {
 	s.HandleDisconnectSession(ctx, Session{GatewayID: gwID, ConnID: connID})
-}
-
-// HandleDisconnectSession 处理连接断开事件：取消心跳检测、将本地会话置入宽限态（跨实例切换时凭 hint 补建），并注册宽限期到期解绑任务。
-func (s *Service) HandleDisconnectSession(_ context.Context, hint Session) {
-	k := sessionKey{gwID: hint.GatewayID, connID: hint.ConnID}
-	// 连接已断开，立刻取消心跳超时检测
-	s.wheel.Cancel(hbKey(k))
-
-	s.mu.Lock()
-	sess, ok := s.sessions[k]
-	// 兼容未传 GatewayID 的历史调用：按 connID 兜底扫描本机会话表
-	if !ok && hint.GatewayID == "" {
-		for candKey, candSess := range s.sessions {
-			if candKey.connID == hint.ConnID {
-				k = candKey
-				sess = candSess
-				ok = true
-				break
-			}
-		}
-	}
-	if !ok {
-		// 本机无缓存时（如由另一台 State 实例接管断连回调），若 hint 含完整身份信息则补建宽限态占位记录
-		if hint.UserID == 0 || hint.DeviceID == "" {
-			s.mu.Unlock()
-			return
-		}
-		cp := hint
-		cp.InGrace = true
-		s.sessions[k] = &cp
-	} else {
-		// 标记会话进入断线宽限期（期间不接受业务帧，等待客户端重连复用）
-		sess.InGrace = true
-	}
-	s.mu.Unlock()
-
-	// 在时间轮注册 ReconnectLease 宽限倒计时，到期未重连则触发 expireLease 条件解绑
-	s.wheel.Set(leaseKey(k), s.cfg.ReconnectLease, func() {
-		s.expireLease(k)
-	})
-}
-
-// expireLease 是断线宽限期到期的时间轮回调：从本地摘除宽限态会话，并在 RouteStore 中执行按代数条件解绑。
-func (s *Service) expireLease(k sessionKey) {
-	// 加锁二次确认会话仍在宽限态（防止重连刚取消/覆盖后被误删）
-	s.mu.Lock()
-	sess, ok := s.sessions[k]
-	if !ok || !sess.InGrace {
-		s.mu.Unlock()
-		return
-	}
-	snap := *sess
-	delete(s.sessions, k)
-	s.mu.Unlock()
-
-	// 严格携带 (AppID, UserID, DeviceID, GatewayID, ConnID, Generation) 条件解绑，绝不误删新代数连接！
-	_ = s.routes.UnbindDevice(context.Background(), snap.AppID, snap.UserID, snap.DeviceID, k.gwID, k.connID, snap.Generation)
 }
 
 // ============================================================

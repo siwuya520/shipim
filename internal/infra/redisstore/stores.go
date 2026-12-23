@@ -43,6 +43,7 @@ var seqMallocLua string
 //	ARGV[3] = expect_conn_id_str（空或 "0" 表示不校验）
 //	ARGV[4] = expect_generation_str（空或 "0" 表示不校验）
 //
+// ARGV[5..6] 批量清理时传入通知频道和消息，匹配成功才发布。
 // 返回：1 表示匹配并已删除，0 表示不存在或身份不匹配未删除。
 // 用 Lua 而非先 GET 后 DEL，是为了把身份比对与删除合成一步，避免并发解绑与重绑交错时误删新连接。
 const casUnbindLua = `
@@ -81,6 +82,9 @@ if expectGenStr ~= "" and expectGenStr ~= "0" and tostring(obj["generation"]) ~=
 end
 
 redis.call("HDEL", KEYS[1], ARGV[1])
+if ARGV[5] and ARGV[6] then
+    redis.call("PUBLISH", ARGV[5], ARGV[6])
+end
 return 1
 `
 

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/shipim/shipim/internal/disconnect"
 	"github.com/shipim/shipim/internal/domain"
 	"github.com/shipim/shipim/pkg/protocol"
 	"github.com/shipim/shipim/pkg/roomwire"
@@ -369,6 +370,7 @@ func (c *Conn) closeWithFinalFrame(finalFrame protocol.ImmutableFrame) {
 	c.fdGuard.DetachAndInvalidate()
 
 	// 原子清零 boundUID 并记录关闭前是否已认证及会话快照（供后续异步通知 State 执行 10s 重连宽限解绑）
+	atMs := time.Now().UnixMilli()
 	hadAuth := c.boundUID.Swap(0) > 0
 	sessSnap := c.SessionSnapshot()
 
@@ -403,11 +405,14 @@ func (c *Conn) closeWithFinalFrame(finalFrame protocol.ImmutableFrame) {
 		_ = c.raw.Close() // 关闭底层 TCP 连接并唤醒可能阻塞的 Write/Read
 	}
 	// 从 Gateway 连接表/房间表摘除连接，并按需异步通知 State 控制面
-	c.gw.unregisterConn(c.id, hadAuth, sessSnap)
+	c.gw.unregisterConn(c.id, hadAuth, sessSnap, atMs)
 }
 
 // Gateway 承载长连接和本地房间索引，并为解码缓冲提供网关级配额。
 type Gateway struct {
+	disconnects *disconnect.Queue
+	registered  sync.WaitGroup // Stop 等待并发 Close 完成最后一次断线入队
+
 	guilds     *guildSubscriptions        // 可选热点公会本地订阅管理器（cfg.HotGuilds 为 true 时启用）
 	cfg        Config                     // Gateway 启动配置与各类保护上限
 	idGen      *snowflake.Generator       // 64 位雪花连接 ID 生成器（全局唯一不复用）
@@ -521,6 +526,9 @@ func New(cfg Config, cb StateControl) *Gateway {
 		ctx:        ctx,                                                    // 绑定生命周期上下文
 		cancel:     cancel,                                                 // 绑定取消函数
 	}
+	if cb != nil {
+		g.disconnects = disconnect.New("gateway disconnect", 4, g.reportDisconnects)
+	}
 	g.lastSampleTime.Store(time.Now().UnixNano()) // 初始化带宽采样基准时刻
 	if cfg.HotGuilds {
 		g.guilds = newGuildSubscriptions() // 按配置开启热点公会订阅管理器
@@ -598,6 +606,8 @@ func (g *Gateway) Stop() {
 		c.Close() // 幂等关闭连接、释放 FD 与读缓冲并通知 State
 	}
 	g.wg.Wait() // 阻塞等待所有后台协程彻底退出
+	g.registered.Wait()
+	g.disconnects.Stop()
 }
 
 // registerConn 通过排空、总连接数与未鉴权连接数检查后登记连接。
@@ -613,12 +623,13 @@ func (g *Gateway) registerConn(raw net.Conn, fd int) (*Conn, error) {
 	}
 	id := uint64(g.idGen.Next()) // 分配 64 位全局唯一雪花 connID
 	c := newConn(id, raw, fd, g) // 构造连接运行时对象（默认套用 4KB 未鉴权帧上限）
+	g.registered.Add(1)
 	g.conns[id] = c              // 写入连接表
 	return c, nil
 }
 
 // unregisterConn 在同一把锁下摘除连接和房间索引，锁外通知 State。
-func (g *Gateway) unregisterConn(connID uint64, hadAuth bool, sess domain.Session) {
+func (g *Gateway) unregisterConn(connID uint64, hadAuth bool, sess domain.Session, atMs int64) {
 	g.mu.Lock() // 加写锁原子摘除连接与所有房间订阅关系
 	c, ok := g.conns[connID]
 	if ok {
@@ -634,6 +645,7 @@ func (g *Gateway) unregisterConn(connID uint64, hadAuth bool, sess domain.Sessio
 	g.mu.Unlock() // 释放锁后再做通知和 RPC，绝不持锁阻塞
 
 	if ok {
+		defer g.registered.Done()
 		c.releaseUnauthSlot()           // 若连接未完成鉴权即断开，归还匿名连接配额槽位
 		if g.guilds != nil && hadAuth { // 若此前已认证且启用了热点公会，通知更新在线索引
 			g.guilds.changed(connID, domain.UserKey{}, nil)
@@ -643,14 +655,7 @@ func (g *Gateway) unregisterConn(connID uint64, hadAuth bool, sess domain.Sessio
 	if ok && hadAuth && g.cb != nil { // 已认证连接断开时，异步通知 State 开启 10s 重连宽限期
 		sess.GatewayID = g.cfg.SvcID // 补全网关实例 ID
 		sess.ConnID = connID         // 补全连接 ID
-		go func(s domain.Session) {
-			// 优先走携带完整会话身份（含 Generation）的无状态解绑接口，不依赖单 State 内存
-			if ext, isExt := g.cb.(SessionDisconnectControl); isExt && s.UserID > 0 {
-				ext.OnDisconnectSession(context.Background(), g, s)
-				return
-			}
-			g.cb.OnDisconnect(context.Background(), g, connID) // 兼容旧版仅传 connID 的回调
-		}(sess)
+		g.disconnects.Push(disconnect.Event{Session: sess, AtMs: atMs})
 	}
 }
 

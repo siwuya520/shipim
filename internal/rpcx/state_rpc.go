@@ -110,6 +110,7 @@ type stateServer interface {
 	BanUser(ctx context.Context, req *BanUserRPCReq) (*RevokeCountRPCResp, error)
 	// OnFrame 处理网关透传上来的单条业务协议帧。
 	OnFrame(ctx context.Context, req *OnFrameReq) (*OnFrameResp, error)
+	DisconnectSessions(context.Context, *DisconnectSessionsReq) (*OnDisconnectResp, error)
 	// OnDisconnect 处理网关上报的连接断开通知。
 	OnDisconnect(ctx context.Context, req *OnDisconnectReq) (*OnDisconnectResp, error)
 }
@@ -244,6 +245,7 @@ func RegisterStateServer(srv *grpc.Server, st *state.Service, gwPool *GatewayPoo
 			unaryMethod(stateServiceName, "BanUser", stateServer.BanUser),
 			unaryMethod(stateServiceName, "OnFrame", stateServer.OnFrame),
 			unaryMethod(stateServiceName, "OnDisconnect", stateServer.OnDisconnect),
+			unaryMethod(stateServiceName, "DisconnectSessions", stateServer.DisconnectSessions),
 		},
 	}, impl)
 }

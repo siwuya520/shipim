@@ -145,7 +145,8 @@ func allowedRoles(method string) []string {
 	case "/" + workerServiceName + "/SubmitGuild", "/" + workerServiceName + "/GuildEvent", "/" + workerServiceName + "/BizGroupPush":
 		return []string{"game"}
 	case "/" + stateServiceName + "/VerifySession", "/" + stateServiceName + "/ReconnectSession",
-		"/" + stateServiceName + "/RenewSessions", "/" + stateServiceName + "/OnFrame", "/" + stateServiceName + "/OnDisconnect":
+		"/" + stateServiceName + "/RenewSessions", "/" + stateServiceName + "/OnFrame", "/" + stateServiceName + "/OnDisconnect",
+		"/" + stateServiceName + "/DisconnectSessions":
 		return []string{"gateway"}
 	case "/" + stateServiceName + "/KickUser", "/" + stateServiceName + "/BanUser":
 		return []string{"operator"}
